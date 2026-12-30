@@ -1137,6 +1137,12 @@ class Session:
             await self.ws.close()
 
     def start(self, video_pts, apt):
+        missing = missing_elements()
+        if missing:
+            raise RuntimeError(
+                f"GStreamer is missing required elements ({', '.join(missing)}). "
+                "Install the GitHub Release build of Discordio (which bundles GStreamer)."
+            )
         s = load_settings()
         height, fps, bitrate = stream_settings(s)
         enc_mode = str(s.get("stream_encoder", "auto"))

@@ -6,7 +6,7 @@ RUN sed -i 's/# ParallelDownloads = 10/ParallelDownloads = 1/' /etc/pacman.conf
 
 RUN pacman -Sydd --noconfirm --root /pacman --dbpath /var/lib/pacman \
 gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly \
-gst-plugins-base-libs gst-plugins-bad-libs gst-libav gst-plugin-pipewire \
+gst-plugins-base-libs gst-plugins-bad-libs gst-libav gst-plugin-pipewire gst-plugin-va \
 faac libnice orc libcdio flac fluidsynth gupnp gupnp-igd gssdp libsrtp nss libvpx openssl \
 libxml2 icu
 # libxml2 + icu: the WebRTC plugin (via libnice / gupnp) needs libxml2.so.2, but

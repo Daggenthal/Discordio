@@ -22,6 +22,10 @@ cp dist/index.js "$STAGE/dist/"
 cp main.py plugin.json package.json README.md LICENSE LICENSE-Deckcord "$STAGE/"
 # Decky expects the contents of defaults/ at the plugin root.
 cp -r defaults/. "$STAGE/"
+if [ -d "out/bin-cache/bin" ]; then
+  echo "Including cached bundled GStreamer from out/bin-cache/bin"
+  cp -a "out/bin-cache/bin" "$STAGE/bin"
+fi
 find "$STAGE" -name '__pycache__' -prune -exec rm -rf {} +
 
 (cd out/stage && zip -qr "../$NAME.zip" "$NAME")
