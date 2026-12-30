@@ -36,7 +36,7 @@ from discordio.overlay_mgr import OverlayManager  # noqa: E402
 from discordio.messages import Messages  # noqa: E402
 from discordio.screenshots import Screenshots  # noqa: E402
 from discordio.settings import (  # noqa: E402
-    FRAME_RATES, MESSAGE_DURATIONS, OVERLAY_ENGINES, OVERLAY_POSITIONS, RESOLUTIONS, Settings,
+    FRAME_RATES, MESSAGE_DURATIONS, OVERLAY_ENGINES, OVERLAY_POSITIONS, RESOLUTIONS, STREAM_ENCODERS, Settings,
 )
 from discordio.steam_view import DiscordView  # noqa: E402
 
@@ -777,6 +777,7 @@ class Plugin:
                          "overlay_size": s.get("overlay_size", "normal"),
                          "overlay_opacity": s.get("overlay_opacity", 100),
                          "overlay_speakers_only": bool(s.get("overlay_speakers_only", False)),
+                         "overlay_compact": bool(s.get("overlay_compact", False)),
                          "message_position": s.get("message_position", "top-left"),
                          "message_duration": s.get("message_duration", 8),
                          "pip_position": s.get("pip_position", "bottom-right"),
@@ -1486,7 +1487,22 @@ class Plugin:
     @classmethod
     async def get_stream_settings(cls):
         s = cls.settings.load()
-        return {"resolution": s["stream_resolution"], "fps": s["stream_fps"]}
+        return {
+            "resolution": s["stream_resolution"],
+            "fps": s["stream_fps"],
+            "encoder": s.get("stream_encoder", "auto"),
+            "game_audio_only": bool(s.get("stream_game_audio_only", True)),
+        }
+
+    @classmethod
+    async def get_stream_status(cls):
+        if cls.capture and cls.capture.running:
+            try:
+                await cls.capture.refresh()
+            except Exception:
+                pass
+        st = (cls.capture.status if cls.capture else None) or {}
+        return {"stream": st.get("stream"), "hw_encoders": st.get("hw_encoders", [])}
 
     @classmethod
     async def apply_nitro_default(cls):
@@ -1499,15 +1515,21 @@ class Plugin:
         return await cls.get_stream_settings()
 
     @classmethod
-    async def set_stream_settings(cls, resolution=None, fps=None):
-        changes = {"quality_chosen": True}
+    async def set_stream_settings(cls, resolution=None, fps=None, encoder=None, game_audio_only=None):
+        changes = {}
         if resolution is not None and str(resolution) in RESOLUTIONS:
             changes["stream_resolution"] = str(resolution)
+            changes["quality_chosen"] = True
         try:
             if fps is not None and int(fps) in FRAME_RATES:
                 changes["stream_fps"] = int(fps)
+                changes["quality_chosen"] = True
         except (TypeError, ValueError):
             pass
+        if encoder is not None and str(encoder) in STREAM_ENCODERS:
+            changes["stream_encoder"] = str(encoder)
+        if game_audio_only is not None:
+            changes["stream_game_audio_only"] = bool(game_audio_only)
         if changes:
             cls.settings.update(**changes)
         return await cls.get_stream_settings()
@@ -1591,6 +1613,53 @@ class Plugin:
         return {"ok": True, "method": res.get("method") if isinstance(res, dict) else None}
 
     @classmethod
+    async def toggle_go_live(cls):
+        """Controller shortcut: start Go Live if in a call, or stop if already live."""
+        st = cls.state or {}
+        if ((st.get("media") or {}).get("live")):
+            res = await cls.stop_go_live()
+            return {**res, "live": False}
+        if not st.get("voice"):
+            return {"ok": False, "live": False, "error": "Join a voice channel or call first"}
+        res = await cls.go_live()
+        return {**res, "live": bool(res.get("ok"))}
+
+    @classmethod
+    async def send_latest_screenshot(cls):
+        """Controller shortcut: upload the newest Steam screenshot to the active call chat or latest conversation."""
+        try:
+            listing = await asyncio.to_thread(cls.screenshots.list, 0, 1)
+        except Exception as e:
+            return {"error": str(e)}
+        items = (listing or {}).get("items") or []
+        if not items:
+            return {"error": "No Steam screenshots found"}
+        shot = items[0]
+        target_id = None
+        target_name = None
+        voice = (cls.state or {}).get("voice")
+        if voice and voice.get("channel_id"):
+            target_id = voice["channel_id"]
+            target_name = voice.get("channel_name") or "current call"
+        if not target_id:
+            convs = cls.messages.list()
+            if convs:
+                target_id = convs[0].get("channel_id")
+                target_name = convs[0].get("label") or "recent chat"
+        if not target_id:
+            recent = await cls.get_recent_channels()
+            if recent and isinstance(recent[0], dict) and recent[0].get("id"):
+                target_id = recent[0]["id"]
+                target_name = recent[0].get("name") or "recent channel"
+        if not target_id:
+            return {"error": "Join a call or open a chat first"}
+        res = await cls.post_screenshot_file(shot["id"], channel_id=target_id)
+        if isinstance(res, dict) and res.get("error"):
+            return res
+        return {"ok": True, "channel": privacy.channel_label(target_name) if privacy.enabled() else target_name,
+                "filename": shot.get("name")}
+
+    @classmethod
     async def get_capture_log(cls):
         lines = cls.capture.lines[-12:]
         if not cls.settings.load().get("diag_show_private"):
@@ -1616,6 +1685,8 @@ class Plugin:
     @classmethod
     async def set_overlay_hide_perf(cls, on):
         cls.settings.update(overlay_hide_perf=bool(on))
+        if cls.overlay:
+            cls.overlay.wake()
         cls._notify_overlay()
         return cls.overlay.info()
 
@@ -1629,8 +1700,8 @@ class Plugin:
         diag.set("perf_hold", diag.OK if ok else diag.WARN, str(detail)[:200])
 
     @classmethod
-    async def set_overlay_look(cls, size=None, opacity=None, speakers_only=None):
-        """Overlay size (small / normal / large), opacity (30-100 %), only show who's talking."""
+    async def set_overlay_look(cls, size=None, opacity=None, speakers_only=None, compact=None):
+        """Overlay size (small / normal / large), opacity (30-100 %), only show who's talking, compact mode."""
         changes = {}
         if size in ("small", "normal", "large"):
             changes["overlay_size"] = size
@@ -1641,6 +1712,8 @@ class Plugin:
                 pass
         if speakers_only is not None:
             changes["overlay_speakers_only"] = bool(speakers_only)
+        if compact is not None:
+            changes["overlay_compact"] = bool(compact)
         if changes:
             cls.settings.update(**changes)
             cls._notify_overlay()
@@ -1659,8 +1732,16 @@ class Plugin:
             changes["overlay_engine"] = engine
         if changes:
             cls.settings.update(**changes)
+            if cls.overlay:
+                cls.overlay.wake()
             cls._notify_overlay()
         return cls.overlay.info()
+
+    @classmethod
+    async def toggle_overlay(cls):
+        """Controller shortcut: toggle the in-game overlay on or off."""
+        cur = bool(cls.settings.load().get("overlay_enabled", True))
+        return await cls.set_overlay_settings(enabled=not cur)
 
     # -- updates
 

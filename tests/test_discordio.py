@@ -99,6 +99,15 @@ class TestSettings(unittest.TestCase):
             self.assertEqual(loaded["overlay_engine"], "steam")
             self.assertEqual(loaded["overlay_opacity"], 55)
 
+            s.update(stream_encoder="bogus", stream_game_audio_only=False, overlay_compact=True)
+            loaded = s.load()
+            self.assertEqual(loaded["stream_encoder"], "auto")
+            self.assertIs(loaded["stream_game_audio_only"], False)
+            self.assertIs(loaded["overlay_compact"], True)
+
+            s.update(stream_encoder="cpu")
+            self.assertEqual(s.load()["stream_encoder"], "cpu")
+
 
 class TestMessages(unittest.TestCase):
     def test_notices_survive_disabled_message_popups_and_mark_read_none(self):
@@ -181,6 +190,27 @@ class TestBridgeAndOverlayEngine(unittest.TestCase):
             self.assertEqual(mgr.active_engine(), "steam")
             s.update(overlay_engine="auto")
             self.assertEqual(mgr.active_engine(), "gamescope")
+
+    def test_mangohud_coexistence_when_hide_perf_is_off(self):
+        import time
+        from discordio.overlay_mgr import OverlayManager
+        with tempfile.TemporaryDirectory() as td:
+            s = settings.Settings(td)
+            mgr = OverlayManager(SimpleNamespace(), td, td, s, "http://127.0.0.1:65123/overlay", SimpleNamespace())
+            mgr.perf = (True, "showing")
+            mgr.call_active = lambda: True
+            mgr.notice_until = time.time() + 10
+
+            # When hide_perf is True, calls/notices hold MangoHud off.
+            s.update(overlay_enabled=True, overlay_hide_perf=True)
+            self.assertTrue(mgr.wants_hold())
+
+            # When hide_perf is False, neither calls nor message notices hide MangoHud;
+            # auto engine selects the Steam overlay layer so both show together.
+            s.update(overlay_enabled=True, overlay_hide_perf=False, overlay_engine="auto")
+            self.assertFalse(mgr.wants_hold())
+            mgr.hold = False
+            self.assertEqual(mgr.active_engine(), "steam")
 
     def test_capture_gst_token_regex(self):
         src = (ROOT / "defaults/capture.py").read_text()
@@ -298,6 +328,29 @@ class TestBridgeAndOverlayEngine(unittest.TestCase):
         # Software fallback still works when only VP8 is offered
         vp8_only = cap.video_encoder_candidates({"VP8": 96}, 4_000_000, 30)
         self.assertEqual(vp8_only[-1][0], "vp8enc")
+        # Explicit CPU mode skips GPU encoders even when H264 is offered
+        cpu_only = cap.video_encoder_candidates({"VP8": 96, "H264": 102}, 4_000_000, 30, mode="cpu")
+        self.assertEqual([n for n, _ in cpu_only], ["vp8enc"])
+        # Game-only audio filter routes games and excludes Discord/Steam browser voices
+        self.assertTrue(cap.should_route_audio_node({
+            "media.class": "Stream/Output/Audio",
+            "application.name": "Cyberpunk 2077",
+            "application.process.binary": "wine64-preloader",
+        }))
+        self.assertFalse(cap.should_route_audio_node({
+            "media.class": "Stream/Output/Audio",
+            "application.name": "Chromium",
+            "application.process.binary": "steamwebhelper",
+        }))
+        self.assertFalse(cap.should_route_audio_node({
+            "media.class": "Stream/Output/Audio",
+            "application.name": "Discord Voice",
+            "node.name": "WEBRTC VoiceEngine",
+        }))
+        self.assertFalse(cap.should_route_audio_node({
+            "media.class": "Stream/Input/Audio",
+            "application.name": "Cyberpunk 2077",
+        }))
 
 
 if __name__ == "__main__":

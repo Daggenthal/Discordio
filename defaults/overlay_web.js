@@ -32,6 +32,14 @@
         font-family: "Motiva Sans", "Noto Sans", sans-serif; color: #fff; box-sizing: border-box;
         transition: opacity .2s; }
       #discordio-overlay[hidden] { display: none; }
+      #discordio-overlay.dio-compact { width: 210px; padding: 6px; border-radius: 8px; background: rgba(18,18,20,0.68); }
+      #discordio-overlay.dio-compact .dio-head { margin-bottom: 0; align-items: center; }
+      #discordio-overlay.dio-compact .dio-g { display: none; }
+      #discordio-overlay.dio-compact .dio-ch { font-size: 12px; }
+      #discordio-overlay.dio-compact .dio-row { height: 26px; gap: 6px; }
+      #discordio-overlay.dio-compact .dio-row.speaking { transform: translateY(-2px); }
+      #discordio-overlay.dio-compact .dio-av { width: 20px; height: 20px; }
+      #discordio-overlay.dio-compact .dio-name { font-size: 12px; }
       #discordio-overlay .dio-head { display: flex; align-items: flex-start; gap: 6px; margin-bottom: 6px; }
       #discordio-overlay .dio-titles { flex: 1; min-width: 0; }
       #discordio-overlay .dio-ch { font-weight: 700; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -212,29 +220,41 @@
     const renderVoice = (state) => {
         const settings = (state && state.settings) || {};
         applyLook(settings);
+        const compact = !!settings.overlay_compact;
+        const me = (state && state.me) || {};
         let voice = state && state.voice;
-        if (voice && settings.overlay_speakers_only) {
+        if (voice && (settings.overlay_speakers_only || compact)) {
             const talking = (voice.members || []).filter((m) => m.speaking);
-            voice = talking.length ? { ...voice, members: talking } : null;
+            if (talking.length) {
+                voice = { ...voice, members: talking };
+            } else if (compact && me.live) {
+                voice = { ...voice, members: [] };
+            } else {
+                voice = null;
+            }
         }
         if (!voice || settings.overlay_enabled === false || settings.overlay_engine_active !== "steam") {
             root.hidden = true;
             return;
         }
         root.hidden = false;
+        root.classList.toggle("dio-compact", compact);
         place(root, settings.overlay_position || "top-left");
 
-        const me = state.me || {};
-        const head = `<div class="dio-head"><div class="dio-titles"><div class="dio-ch">${esc(voice.channel_name)}</div>` +
-            `<div class="dio-g">${esc(voice.guild_name)}</div></div>${me.live ? '<span class="dio-tag dio-live">LIVE</span>' : ""}</div>`;
+        const members = voice.members || [];
+        const showHead = !compact || (members.length === 0 && me.live);
+        const head = showHead
+            ? `<div class="dio-head"><div class="dio-titles"><div class="dio-ch">${esc(voice.channel_name)}</div>` +
+              `<div class="dio-g">${esc(voice.guild_name)}</div></div>${me.live ? '<span class="dio-tag dio-live">LIVE</span>' : ""}</div>`
+            : "";
         if (head !== lastHead) {
             let h = root.querySelector(".dio-head");
-            if (h) h.outerHTML = head; else root.insertAdjacentHTML("afterbegin", head);
+            if (h) h.remove();
+            if (head) root.insertAdjacentHTML("afterbegin", head);
             lastHead = head;
         }
 
         const seen = new Set();
-        const members = voice.members || [];
         let cursor = root.querySelector(".dio-head");
         for (const m of members) {
             seen.add(m.id);

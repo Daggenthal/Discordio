@@ -18,7 +18,7 @@ import { useDeckcordState, waitLoaded, waitLoggedIn } from "./hooks/useDeckcordS
 import { MuteButton } from "./components/buttons/MuteButton";
 import { DeafenButton } from "./components/buttons/DeafenButton";
 import { DisconnectButton } from "./components/buttons/DisconnectButton";
-import { PushToTalkButton, CallShortcutsPanel, cleanupPtt, startMicShortcut } from "./components/buttons/PushToTalk";
+import { PushToTalkButton, CallShortcutsPanel, ExtraShortcutsPanel, cleanupPtt, startMicShortcut } from "./components/buttons/PushToTalk";
 import { syncPttMode } from "./lib/shortcuts";
 import { VoiceChannelView } from "./components/VoiceChatViews";
 import { ServersPanel, FriendsPanel, FavoritesPanel } from "./components/BrowsePanels";
@@ -277,6 +277,14 @@ const SettingsPanel = () => {
       </PanelSectionRow>
       <PanelSectionRow>
         <ToggleField
+          label="Auto Streamer Mode on Go Live"
+          description="Automatically turns Streamer Mode on when you start Go Live, and restores it when your stream ends"
+          checked={ui.autoStreamerMode}
+          onChange={(v) => setUiSetting("autoStreamerMode", v)}
+        />
+      </PanelSectionRow>
+      <PanelSectionRow>
+        <ToggleField
           label="Show Badges"
           description="Your Discord badges under your name"
           checked={ui.showBadges}
@@ -401,6 +409,7 @@ const Content = () => {
             <SafeSection name="Audio check"><AudioCheckPanel /></SafeSection>
             <SafeSection name="Mic button"><PushToTalkButton /></SafeSection>
             <SafeSection name="Call shortcuts"><CallShortcutsPanel /></SafeSection>
+            <SafeSection name="Extra shortcuts"><ExtraShortcutsPanel /></SafeSection>
           </Collapsible>
           <Collapsible title="Messages" label="Recent Messages" badge={unread} defaultOpen={false} bottomCollapse={false}>
             <SafeSection name="Messages"><MessagesPanel /></SafeSection>
@@ -467,6 +476,37 @@ export default definePlugin(() => {
   };
   addEventListener("message", notificationListener);
 
+  // Auto Streamer Mode on Go Live: automatically hide names while streaming and restore afterwards.
+  let wasLive = false;
+  let autoStreamerPrev: boolean | null = null;
+  const autoStreamerListener = (st: any) => {
+    const isLive = !!st?.me?.is_live;
+    if (isLive && !wasLive) {
+      wasLive = true;
+      const curUi = getUiSettings();
+      if (curUi.autoStreamerMode) {
+        autoStreamerPrev = curUi.hideUsernames;
+        if (!curUi.hideUsernames) {
+          setUiSetting("hideUsernames", true);
+          call("set_hide_names", true).catch(() => {});
+          toaster.toast({ title: "Discordio", body: "Streamer Mode enabled for Go Live" });
+        }
+      }
+    } else if (!isLive && wasLive) {
+      wasLive = false;
+      if (autoStreamerPrev !== null) {
+        const restore = autoStreamerPrev;
+        autoStreamerPrev = null;
+        if (getUiSettings().hideUsernames !== restore) {
+          setUiSetting("hideUsernames", restore);
+          call("set_hide_names", restore).catch(() => {});
+          toaster.toast({ title: "Discordio", body: restore ? "Streamer Mode kept on" : "Streamer Mode restored (off)" });
+        }
+      }
+    }
+  };
+  addEventListener("state", autoStreamerListener);
+
   const setPlaying = () => {
     safe("Report current game", () => {
       const app = (Router as any).MainRunningApp;
@@ -526,6 +566,7 @@ export default definePlugin(() => {
       loadedWait.cancel();
       loggedInWait?.cancel();
       removeEventListener("message", notificationListener);
+      removeEventListener("state", autoStreamerListener);
       for (const fn of [unpatchMenu, appLifetimeUnregister, settingsChangeUnregister, cleanupPtt, stopMic, stopCallNotifications, stopCaptchaNotifications, stopLoginHandoff, stopWatchNotices]) {
         try {
           fn?.();

@@ -11,9 +11,12 @@ from . import system
 DEFAULTS = {
     "stream_resolution": "720",
     "stream_fps": 30,
+    "stream_encoder": "auto",
+    "stream_game_audio_only": True,
     "overlay_enabled": True,
     "overlay_position": "top-left",
     "overlay_engine": "auto",
+    "overlay_compact": False,
     # Show the overlay while a call rings or you're in one, even when it's off.
     "overlay_calls": True,
     "overlay_hide_perf": True,
@@ -38,6 +41,7 @@ DEFAULTS = {
 
 RESOLUTIONS = {"480", "720", "1080", "1440", "2160", "source"}
 FRAME_RATES = {5, 10, 15, 24, 30, 45, 60}
+STREAM_ENCODERS = {"auto", "gpu", "cpu"}
 OVERLAY_POSITIONS = {"top-left", "top-right", "bottom-left", "bottom-right"}
 OVERLAY_ENGINES = {"auto", "gamescope", "steam"}
 MESSAGE_DURATIONS = {4, 8, 15, 30}
@@ -91,6 +95,10 @@ class Settings:
             s["pip_position"] = DEFAULTS["pip_position"]
         if s.get("overlay_engine") not in OVERLAY_ENGINES:
             s["overlay_engine"] = DEFAULTS["overlay_engine"]
+        if s.get("stream_encoder") not in STREAM_ENCODERS:
+            s["stream_encoder"] = DEFAULTS["stream_encoder"]
+        s["stream_game_audio_only"] = bool(s.get("stream_game_audio_only", True))
+        s["overlay_compact"] = bool(s.get("overlay_compact", False))
         try:
             op = int(s.get("overlay_opacity", 100))
         except (TypeError, ValueError):

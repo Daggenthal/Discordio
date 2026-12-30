@@ -49,6 +49,8 @@ class OverlayManager:
         self.notice_until = 0.0  # a Discordio notice is on screen until then
         self.hold = False  # performance overlay held off for a call (or a notice)
         self.hold_since = 0.0
+        self._wake = None
+        self._steam_wake = None
 
     def enabled(self, s=None):
         """On, or off but turned on for the call that's ringing / in progress."""
@@ -61,14 +63,17 @@ class OverlayManager:
             return False
 
     def wants_hold(self, s=None):
-        """A call is ringing or in progress and the overlay is showing for it."""
+        """Whether we should temporarily hide Steam's performance overlay (MangoHud).
+
+        When the user turns off 'Hide Performance Overlay', we never hide MangoHud —
+        Discordio renders calls and message popups on Steam's overlay layer instead,
+        so FPS / frametimes and Discordio stay visible at the same time.
+        """
         s = s or self.settings.load()
-        # A notice always borrows the screen for its few seconds; the setting
-        # only decides whether a call keeps the performance overlay hidden.
-        if time.time() < self.notice_until:
-            return True
         if not s.get("overlay_hide_perf", True):
             return False
+        if time.time() < self.notice_until:
+            return True
         try:
             return bool(self.enabled(s) and self.call_active())
         except Exception:
@@ -161,12 +166,19 @@ class OverlayManager:
             pass
         return result
 
+    def wake(self):
+        if self._wake is not None:
+            self._wake.set()
+        if self._steam_wake is not None:
+            self._steam_wake.set()
+
     async def show_notice(self, seconds):
-        """Make room for a notice: overlay on and the performance overlay
+        """Make room for a notice: overlay on and (if allowed) the performance overlay
         off for that long, then back as it was. False if it can't be shown."""
         s = self.settings.load()
         self.notice_until = time.time() + seconds
         await self._update_hold(s)
+        self.wake()
         return True
 
     async def _update_hold(self, s=None):
@@ -206,6 +218,8 @@ class OverlayManager:
                 self.log.info("performance overlay: %s", self._restore_perf())
         except Exception:
             pass
+        self._wake = asyncio.Event()
+        self._steam_wake = asyncio.Event()
         self._steam_task = asyncio.get_running_loop().create_task(self._steam_layer())
         try:
             while True:
@@ -238,7 +252,14 @@ class OverlayManager:
                 except Exception as e:
                     self.status = f"error: {e}"
                     diag.set("overlay", diag.ERROR, self.status)
-                await asyncio.sleep(2)
+                if self._wake is not None:
+                    self._wake.clear()
+                    try:
+                        await asyncio.wait_for(self._wake.wait(), timeout=2)
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(2)
         finally:
             if self._steam_task and not self._steam_task.done():
                 self._steam_task.cancel()
@@ -330,35 +351,40 @@ class OverlayManager:
         while True:
             try:
                 want = self.active_engine() == "steam"
-                if not want and not self.steam_tabs:
-                    await asyncio.sleep(3)
-                    continue
-                if script is None:
-                    script = self._web_script()
-                injected = set()
-                remaining = set(self.steam_tabs)
-                for info in await cdp.list_targets():
-                    if not info.get("title", "").lower().startswith(STEAM_LAYER_TABS):
-                        continue
-                    t = cdp.Target(info)
-                    try:
-                        await t.connect()
-                        if want:
-                            await t.evaluate(script, timeout=5)
-                            injected.add(t.title)
-                        elif t.title in remaining:
-                            await t.evaluate(stop, timeout=5)
-                            remaining.discard(t.title)
-                    except Exception as e:
-                        self.log.warning(f"Steam-layer overlay on {t.title}: {e}")
-                    finally:
-                        await t.close()
-                self.steam_tabs = injected if want else remaining
+                if want or self.steam_tabs:
+                    if script is None:
+                        script = self._web_script()
+                    injected = set()
+                    remaining = set(self.steam_tabs)
+                    for info in await cdp.list_targets():
+                        if not info.get("title", "").lower().startswith(STEAM_LAYER_TABS):
+                            continue
+                        t = cdp.Target(info)
+                        try:
+                            await t.connect()
+                            if want:
+                                await t.evaluate(script, timeout=5)
+                                injected.add(t.title)
+                            elif t.title in remaining:
+                                await t.evaluate(stop, timeout=5)
+                                remaining.discard(t.title)
+                        except Exception as e:
+                            self.log.warning(f"Steam-layer overlay on {t.title}: {e}")
+                        finally:
+                            await t.close()
+                    self.steam_tabs = injected if want else remaining
             except asyncio.CancelledError:
                 raise
             except Exception:
                 pass
-            await asyncio.sleep(3)
+            if self._steam_wake is not None:
+                self._steam_wake.clear()
+                try:
+                    await asyncio.wait_for(self._steam_wake.wait(), timeout=3)
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(3)
 
     def info(self):
         s = self.settings.load()
@@ -366,5 +392,6 @@ class OverlayManager:
                 "engine": s.get("overlay_engine", "auto"), "active": self.active_engine(s), "status": self.status,
                 "perf_overlay": self.perf[1], "calls": s.get("overlay_calls", True),
                 "size": s.get("overlay_size", "normal"), "opacity": s.get("overlay_opacity", 100),
-                "speakers_only": bool(s.get("overlay_speakers_only", False)), "hold": self.hold,
+                "speakers_only": bool(s.get("overlay_speakers_only", False)),
+                "compact": bool(s.get("overlay_compact", False)), "hold": self.hold,
                 "hide_perf": bool(s.get("overlay_hide_perf", True))}

@@ -191,6 +191,157 @@ def current_variant():
     return source_settings()[0]
 
 
+GAME_SINK_NAME = "discordio_game_audio"
+AUDIO_EXCLUDE_TOKENS = (
+    "steamwebhelper", "chromium", "discord", "webrtc", "discordio",
+    "pulseaudio", "pipewire", "gst-launch", "python",
+)
+
+
+def should_route_audio_node(props):
+    """True if a PipeWire audio output stream belongs to a game/app (not Discord/browser voice)."""
+    if not isinstance(props, dict):
+        return False
+    if props.get("media.class") != "Stream/Output/Audio":
+        return False
+    haystack = " ".join(
+        str(props.get(k) or "")
+        for k in ("node.name", "application.name", "application.process.binary", "media.name")
+    ).lower()
+    if not haystack.strip():
+        return False
+    return not any(tok in haystack for tok in AUDIO_EXCLUDE_TOKENS)
+
+
+def cleanup_stale_game_sink():
+    """Remove any leftover discordio_game_audio virtual sink from a previous crash."""
+    env = _clean_sys_env()
+    try:
+        r = subprocess.run(["pactl", "list", "short", "modules"], capture_output=True, text=True, timeout=3, env=env)
+        if r.returncode != 0:
+            return
+        for line in r.stdout.splitlines():
+            if f"sink_name={GAME_SINK_NAME}" in line:
+                mod_id = line.split()[0]
+                if mod_id.isdigit():
+                    subprocess.run(["pactl", "unload-module", mod_id], capture_output=True, timeout=3, env=env)
+    except Exception:
+        pass
+
+
+def setup_game_audio_sink():
+    """Create a temporary PipeWire null sink for echo-free game audio capture."""
+    env = _clean_sys_env()
+    try:
+        cleanup_stale_game_sink()
+        r = subprocess.run(
+            ["pactl", "load-module", "module-null-sink",
+             f"sink_name={GAME_SINK_NAME}",
+             "sink_properties=device.description=DiscordioGameAudio"],
+            capture_output=True, text=True, timeout=3, env=env,
+        )
+        mod_id = r.stdout.strip()
+        if r.returncode == 0 and mod_id.isdigit():
+            return mod_id, GAME_SINK_NAME
+    except Exception as e:
+        log.warning(f"could not create game-only audio sink: {e}")
+    return None, None
+
+
+def teardown_game_audio_sink(mod_id):
+    if not mod_id:
+        return
+    env = _clean_sys_env()
+    try:
+        subprocess.run(["pactl", "unload-module", str(mod_id)], capture_output=True, timeout=3, env=env)
+    except Exception:
+        pass
+
+
+def link_game_audio_nodes(sink_name=GAME_SINK_NAME):
+    """Link game audio output streams in parallel to our capture sink (leaving speakers untouched)."""
+    env = _clean_sys_env()
+    try:
+        out = subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=4, env=env).stdout
+        objs = json.loads(out or "[]")
+    except Exception:
+        return 0
+
+    sink_id = None
+    game_node_ids = set()
+    for o in objs:
+        if o.get("type") != "PipeWire:Interface:Node":
+            continue
+        p = (o.get("info") or {}).get("props") or {}
+        if p.get("node.name") == sink_name:
+            sink_id = o.get("id")
+        elif should_route_audio_node(p):
+            game_node_ids.add(o.get("id"))
+
+    if sink_id is None or not game_node_ids:
+        return 0
+
+    sink_fl = None
+    sink_fr = None
+    game_ports = []
+    existing_links = set()
+
+    for o in objs:
+        otype = o.get("type")
+        info = o.get("info") or {}
+        if otype == "PipeWire:Interface:Link":
+            op = info.get("output-port-id")
+            ip = info.get("input-port-id")
+            if op is not None and ip is not None:
+                existing_links.add((op, ip))
+        elif otype == "PipeWire:Interface:Port":
+            p = info.get("props") or {}
+            nid = p.get("node.id")
+            direction = info.get("direction") or p.get("port.direction")
+            ch = str(p.get("audio.channel") or p.get("port.name") or "").upper()
+            if nid == sink_id and direction in ("input", "in"):
+                if "FL" in ch or sink_fl is None:
+                    if "FR" not in ch:
+                        sink_fl = o.get("id")
+                if "FR" in ch or (sink_fr is None and o.get("id") != sink_fl):
+                    if "FL" not in ch:
+                        sink_fr = o.get("id")
+            elif nid in game_node_ids and direction in ("output", "out"):
+                game_ports.append((o.get("id"), ch))
+
+    if sink_fl is None and sink_fr is None:
+        return 0
+    if sink_fr is None:
+        sink_fr = sink_fl
+    if sink_fl is None:
+        sink_fl = sink_fr
+
+    linked = 0
+    for pid, ch in game_ports:
+        if pid is None:
+            continue
+        targets = []
+        if "MONO" in ch or ch in ("FC", "OUTPUT_MONO"):
+            targets = [sink_fl, sink_fr]
+        elif "FR" in ch or ch.endswith("_1") or ch.endswith("_R"):
+            targets = [sink_fr]
+        elif "FL" in ch or ch.endswith("_0") or ch.endswith("_L"):
+            targets = [sink_fl]
+        else:
+            continue
+        for tid in dict.fromkeys(targets):
+            if (pid, tid) in existing_links:
+                continue
+            try:
+                r = subprocess.run(["pw-link", str(pid), str(tid)], capture_output=True, timeout=2, env=env)
+                if r.returncode == 0:
+                    existing_links.add((pid, tid))
+                    linked += 1
+            except Exception:
+                pass
+    return linked
+
+
 def audio_source():
     """
     The default output's monitor, i.e. what the game sounds like. If the
@@ -279,11 +430,12 @@ def available_hw_encoders():
     return found
 
 
-def video_encoder_candidates(video_pts, bitrate, fps):
+def video_encoder_candidates(video_pts, bitrate, fps, mode="auto"):
     """
     Ordered list of (encoder_name, pipeline_fragment) candidates for Go Live.
     Prefers GPU hardware encoders (VA-API VP8/H.264, Vulkan H.264 on AMD RADV)
     to avoid stealing CPU cores from the running game, falling back to vp8enc.
+    When mode == "cpu", skips hardware encoders and uses vp8enc directly.
     """
     kbps = max(500, int(bitrate // 1000))
     keyint = max(15, int(fps * 2))
@@ -292,47 +444,48 @@ def video_encoder_candidates(video_pts, bitrate, fps):
     h264_pt = video_pts.get("H264")
     has_h264_pay = Gst.ElementFactory.find("rtph264pay") is not None and Gst.ElementFactory.find("h264parse") is not None
 
-    if vp8_pt is not None:
-        if Gst.ElementFactory.find("vavp8enc") is not None:
-            out.append((
-                "vavp8enc",
-                f"videoconvert ! video/x-raw,format=NV12 ! vavp8enc rate-control=cbr bitrate={kbps} key-int-max={keyint} ! "
-                f"rtpvp8pay picture-id-mode=15-bit ! queue ! application/x-rtp,media=video,encoding-name=VP8,payload={vp8_pt} ! send."
-            ))
-        if Gst.ElementFactory.find("vaapivp8enc") is not None:
-            out.append((
-                "vaapivp8enc",
-                f"videoconvert ! video/x-raw,format=NV12 ! vaapivp8enc rate-control=cbr bitrate={kbps} keyframe-period={keyint} ! "
-                f"rtpvp8pay picture-id-mode=15-bit ! queue ! application/x-rtp,media=video,encoding-name=VP8,payload={vp8_pt} ! send."
-            ))
-
-    if h264_pt is not None and has_h264_pay:
-        for name in ("vah264enc", "vah264lpenc"):
-            if Gst.ElementFactory.find(name) is not None:
+    if mode != "cpu":
+        if vp8_pt is not None:
+            if Gst.ElementFactory.find("vavp8enc") is not None:
                 out.append((
-                    name,
-                    f"videoconvert ! video/x-raw,format=NV12 ! {name} rate-control=cbr bitrate={kbps} key-int-max={keyint} b-frames=0 ! "
+                    "vavp8enc",
+                    f"videoconvert ! video/x-raw,format=NV12 ! vavp8enc rate-control=cbr bitrate={kbps} key-int-max={keyint} ! "
+                    f"rtpvp8pay picture-id-mode=15-bit ! queue ! application/x-rtp,media=video,encoding-name=VP8,payload={vp8_pt} ! send."
+                ))
+            if Gst.ElementFactory.find("vaapivp8enc") is not None:
+                out.append((
+                    "vaapivp8enc",
+                    f"videoconvert ! video/x-raw,format=NV12 ! vaapivp8enc rate-control=cbr bitrate={kbps} keyframe-period={keyint} ! "
+                    f"rtpvp8pay picture-id-mode=15-bit ! queue ! application/x-rtp,media=video,encoding-name=VP8,payload={vp8_pt} ! send."
+                ))
+
+        if h264_pt is not None and has_h264_pay:
+            for name in ("vah264enc", "vah264lpenc"):
+                if Gst.ElementFactory.find(name) is not None:
+                    out.append((
+                        name,
+                        f"videoconvert ! video/x-raw,format=NV12 ! {name} rate-control=cbr bitrate={kbps} key-int-max={keyint} b-frames=0 ! "
+                        f"video/x-h264,profile=constrained-baseline ! h264parse ! "
+                        f"rtph264pay config-interval=-1 aggregate-mode=zero-latency ! queue ! "
+                        f"application/x-rtp,media=video,encoding-name=H264,payload={h264_pt} ! send."
+                    ))
+            if Gst.ElementFactory.find("vaapih264enc") is not None:
+                out.append((
+                    "vaapih264enc",
+                    f"videoconvert ! video/x-raw,format=NV12 ! vaapih264enc rate-control=cbr bitrate={kbps} keyframe-period={keyint} max-bframes=0 ! "
                     f"video/x-h264,profile=constrained-baseline ! h264parse ! "
                     f"rtph264pay config-interval=-1 aggregate-mode=zero-latency ! queue ! "
                     f"application/x-rtp,media=video,encoding-name=H264,payload={h264_pt} ! send."
                 ))
-        if Gst.ElementFactory.find("vaapih264enc") is not None:
-            out.append((
-                "vaapih264enc",
-                f"videoconvert ! video/x-raw,format=NV12 ! vaapih264enc rate-control=cbr bitrate={kbps} keyframe-period={keyint} max-bframes=0 ! "
-                f"video/x-h264,profile=constrained-baseline ! h264parse ! "
-                f"rtph264pay config-interval=-1 aggregate-mode=zero-latency ! queue ! "
-                f"application/x-rtp,media=video,encoding-name=H264,payload={h264_pt} ! send."
-            ))
-        if Gst.ElementFactory.find("vulkanh264enc") is not None and Gst.ElementFactory.find("vulkanupload") is not None:
-            out.append((
-                "vulkanh264enc",
-                f"videoconvert ! video/x-raw,format=NV12 ! vulkanupload ! "
-                f"vulkanh264enc rate-control=cbr bitrate={kbps} idr-period={keyint} b-frames=0 ! "
-                f"video/x-h264,profile=constrained-baseline ! h264parse ! "
-                f"rtph264pay config-interval=-1 aggregate-mode=zero-latency ! queue ! "
-                f"application/x-rtp,media=video,encoding-name=H264,payload={h264_pt} ! send."
-            ))
+            if Gst.ElementFactory.find("vulkanh264enc") is not None and Gst.ElementFactory.find("vulkanupload") is not None:
+                out.append((
+                    "vulkanh264enc",
+                    f"videoconvert ! video/x-raw,format=NV12 ! vulkanupload ! "
+                    f"vulkanh264enc rate-control=cbr bitrate={kbps} idr-period={keyint} b-frames=0 ! "
+                    f"video/x-h264,profile=constrained-baseline ! h264parse ! "
+                    f"rtph264pay config-interval=-1 aggregate-mode=zero-latency ! queue ! "
+                    f"application/x-rtp,media=video,encoding-name=H264,payload={h264_pt} ! send."
+                ))
 
     if vp8_pt is not None:
         threads = max(2, min(8, (os.cpu_count() or 4) // 2))
@@ -920,6 +1073,9 @@ class Session:
         self.last_frame = 0.0
         self.started = time.time()
         self.preset = ""
+        self.encoder = ""
+        self.audio_mode = ""
+        self._sink_module_id = None
         self.error = None
         self.vsrc = None
         self.format = None
@@ -928,6 +1084,8 @@ class Session:
         return {
             "running": self.pipe is not None,
             "preset": self.preset,
+            "encoder": self.encoder,
+            "audio_mode": self.audio_mode,
             "frames": self.frames,
             "last_frame_age_s": round(time.time() - self.last_frame, 1) if self.last_frame else None,
             "error": self.error,
@@ -979,7 +1137,10 @@ class Session:
             await self.ws.close()
 
     def start(self, video_pts, apt):
-        height, fps, bitrate = stream_settings(load_settings())
+        s = load_settings()
+        height, fps, bitrate = stream_settings(s)
+        enc_mode = str(s.get("stream_encoder", "auto"))
+        game_audio_only = bool(s.get("stream_game_audio_only", True))
         # Frames come from the shared tap, so going live never opens a second
         # connection to gamescope (and the preview keeps working while live).
         variant, libs, _node, feed_w, feed_h, feed_fps = self.helper.tap.ensure(for_stream=True)
@@ -990,8 +1151,23 @@ class Session:
         self.format = {"width": width, "height": fh, "fps": fps}
         feed_caps = f"video/x-raw,format=I420,width={feed_w},height={feed_h},framerate={feed_fps}/1,pixel-aspect-ratio=1/1"
         out_caps = f"video/x-raw,format=I420,width={width},height={fh},framerate={fps}/1,pixel-aspect-ratio=1/1"
-        aud = audio_source()
-        candidates = video_encoder_candidates(video_pts, bitrate, fps)
+        if os.environ.get("DISCORDIO_TEST_AUDIO"):
+            aud = os.environ["DISCORDIO_TEST_AUDIO"]
+            self.audio_mode = "test"
+        elif game_audio_only:
+            mod_id, sink_name = setup_game_audio_sink()
+            if mod_id and sink_name:
+                self._sink_module_id = mod_id
+                aud = f'pulsesrc device="{sink_name}.monitor"'
+                self.audio_mode = "game-only"
+                link_game_audio_nodes(sink_name)
+            else:
+                aud = audio_source()
+                self.audio_mode = "silence" if "audiotestsrc" in aud else "system"
+        else:
+            aud = audio_source()
+            self.audio_mode = "silence" if "audiotestsrc" in aud else "system"
+        candidates = video_encoder_candidates(video_pts, bitrate, fps, mode=enc_mode)
         if not candidates:
             raise RuntimeError("no compatible video encoder found for Discord's WebRTC offer")
 
@@ -1026,11 +1202,12 @@ class Session:
         if pipe is None or webrtc is None:
             raise RuntimeError(f"all video encoders failed (last error: {last_err})")
 
+        self.encoder = chosen or ""
         base_preset = f"{fh}p{fps}" if height else f"source ({fh}p) @{fps}"
         self.preset = f"{base_preset} [{chosen}]"
         if libs != MY_LIBS:
             self.preset += f" (captured by {libs} GStreamer)"
-        log.info(f"starting stream {self.preset} with method {variant}")
+        log.info(f"starting stream {self.preset} ({self.audio_mode} audio) with method {variant}")
         webrtc.connect("on-ice-candidate", lambda _, idx, cand: self.send({"ice": {"candidate": cand, "sdpMLineIndex": idx}}))
         # Count frames reaching the encoder, for diagnostics and the stall warning.
         pipe.get_by_name("frames").get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self.on_frame)
@@ -1058,7 +1235,14 @@ class Session:
         """Report pipeline errors and a stalled feed instead of streaming nothing silently."""
         warned = False
         begin = time.time()
+        ticks = 0
         while self.pipe is not None:
+            ticks += 1
+            if self._sink_module_id and ticks % 2 == 0:
+                try:
+                    await asyncio.to_thread(link_game_audio_nodes)
+                except Exception:
+                    pass
             # No GLib main loop here, so poll the bus.
             bus = self.pipe.get_bus()
             while True:
@@ -1111,6 +1295,9 @@ class Session:
             self.vsrc = None
             pipe, self.pipe = self.pipe, None
             self.webrtc = None
+            mod_id, self._sink_module_id = self._sink_module_id, None
+        if mod_id:
+            self.loop.run_in_executor(None, teardown_game_audio_sink, mod_id)
         if pipe is not None:
             # Teardown off the event loop; a stuck source can block it.
             self.loop.run_in_executor(None, pipe.set_state, Gst.State.NULL)
@@ -1176,6 +1363,7 @@ def check_other_libs(libs):
 def main():
     from aiohttp import web  # type: ignore
     die_with_parent()
+    cleanup_stale_game_sink()
     Gst.init(None)
     loop = asyncio.new_event_loop()  # explicit: newer Python won't create one implicitly
     asyncio.set_event_loop(loop)

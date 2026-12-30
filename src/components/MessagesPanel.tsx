@@ -11,6 +11,16 @@ import { ActionRow, MutedIcon, UnreadBadge, markRead, setPopupMute } from "./Unr
 import { ColorButton } from "./ColorButton";
 import { Avatar } from "./VoiceChatViews";
 import { ChoiceSlider } from "./ChoiceSlider";
+import { isFavorite, toggleFavorite } from "../lib/favorites";
+import { DEFAULT_QUICK_REPLIES, setUiSetting, useUiSettings } from "../lib/settings";
+import {
+  openChannelConversation,
+  openConversationWith,
+  openSavedConversation,
+  takePendingConversation,
+} from "../lib/conversationNav";
+
+export { openChannelConversation, openConversationWith, openSavedConversation };
 
 type Conversation = {
   channel_id: string;
@@ -44,28 +54,6 @@ const ago = (t: number) => {
   return s < 60 ? "now" : s < 3600 ? `${Math.floor(s / 60)}m` : `${Math.floor(s / 3600)}h`;
 };
 
-// Open a conversation from elsewhere (e.g. a friend's Message button). The
-// Messages section may be collapsed (unmounted), so the request is kept
-// until the panel mounts.
-let pendingOpen: Conversation | null = null;
-export async function openConversationWith(friend: { id: string; name: string; avatar: string | null }) {
-  const res: any = await call("open_dm", friend.id);
-  if (!res || res.error) {
-    toaster.toast({ title: "Discordio", body: `Couldn't open the conversation: ${res?.error || "no answer"}` });
-    return;
-  }
-  pendingOpen = { channel_id: res.channel_id, label: friend.name, is_dm: true, avatar: friend.avatar, unread: 0 };
-  fire("expand:Messages");
-  fire("open-conversation");
-}
-
-// Open a server text channel in the Messages section.
-export function openChannelConversation(ch: { id: string; name: string; guild?: string }) {
-  pendingOpen = { channel_id: ch.id, label: `#${ch.name}${ch.guild ? ` · ${ch.guild}` : ""}`, is_dm: false, avatar: null, unread: 0 };
-  fire("expand:Messages");
-  fire("open-conversation");
-}
-
 // DMs and mentions that came in: open one to read and reply.
 export function MessagesPanel() {
   const [convs, setConvs] = useState<Conversation[] | null>(null);
@@ -75,9 +63,7 @@ export function MessagesPanel() {
     const back = restoredState<Conversation | null>("conversation");
     if (back) return back;
     if (restored) return restored.conv;
-    const p = pendingOpen;
-    pendingOpen = null;
-    return p;
+    return takePendingConversation();
   });
   const setOpen = (c: Conversation | null) => {
     remember("conversation", c);
@@ -89,15 +75,14 @@ export function MessagesPanel() {
   useEffect(
     () =>
       on("open-conversation", () => {
-        if (pendingOpen) {
-          setOpen(pendingOpen);
-          pendingOpen = null;
-        }
+        const next = takePendingConversation();
+        if (next) setOpen(next);
       }),
     []
   );
 
   const [actionsFor, setActionsFor] = useState<string | null>(null);
+  const [, setFavTick] = useState(0);
   const load = () =>
     call<[], { conversations: Conversation[] }>("get_conversations")
       .then((r) => setConvs(r?.conversations ?? []))
@@ -152,7 +137,7 @@ export function MessagesPanel() {
               <span style={{ flex: 1, minWidth: 0 }}>
                 <span style={{ display: "flex", gap: 6, alignItems: "center" }}>
                   <b style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", opacity: c.unread > 0 || c.mentions ? 1 : 0.85 }}>
-                    {c.label}
+                    {isFavorite(c.channel_id) ? "★ " : ""}{c.label}
                   </b>
                   <UnreadBadge unread={c.unread} mentions={c.mentions} />
                   {(c.muted || c.popups_muted) && <MutedIcon />}
@@ -172,6 +157,20 @@ export function MessagesPanel() {
         {actionsFor === c.channel_id && (
           <ActionRow
             actions={[
+              {
+                label: isFavorite(c.channel_id) ? "Unfavorite" : "★ Favorite",
+                onClick: () => {
+                  const on = toggleFavorite({
+                    id: c.channel_id,
+                    name: c.label,
+                    avatar: c.avatar,
+                    kind: c.is_dm ? "dm" : "text",
+                  });
+                  toaster.toast({ title: "Discordio", body: on ? `★ ${c.label} added to Favorites` : `${c.label} removed from Favorites` });
+                  setActionsFor(null);
+                  setFavTick((n) => n + 1);
+                },
+              },
               { label: "Mark as Read", onClick: async () => { await markRead([c.channel_id], undefined, c.label); setActionsFor(null); load(); } },
               {
                 label: c.popups_muted ? "Unmute Popups" : "Mute Popups",
@@ -187,13 +186,74 @@ export function MessagesPanel() {
   );
 }
 
+function QuickRepliesEditor() {
+  const ui = useUiSettings();
+  const [draft, setDraft] = useState("");
+  const replies = ui.quickReplies;
+  const add = () => {
+    const clean = draft.trim().slice(0, 120);
+    if (!clean) return;
+    if (replies.includes(clean)) {
+      toaster.toast({ title: "Discordio", body: "That quick reply already exists" });
+      return;
+    }
+    if (replies.length >= 16) {
+      toaster.toast({ title: "Discordio", body: "Maximum 16 quick replies reached" });
+      return;
+    }
+    setUiSetting("quickReplies", [...replies, clean]);
+    setDraft("");
+  };
+  return (
+    <>
+      <PanelSectionRow>
+        <TextField
+          label="New Quick Reply"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e: any) => e.key === "Enter" && add()}
+        />
+      </PanelSectionRow>
+      <PanelSectionRow>
+        <ButtonItem layout="below" disabled={!draft.trim()} onClick={add}>
+          + Add Quick Reply
+        </ButtonItem>
+      </PanelSectionRow>
+      {replies.map((r, i) => (
+        <PanelSectionRow key={`${i}-${r}`}>
+          <ButtonItem
+            layout="inline"
+            label={<span style={{ fontSize: 12, wordBreak: "break-word" }}>{r}</span>}
+            onClick={() => setUiSetting("quickReplies", replies.filter((_, idx) => idx !== i))}
+          >
+            Remove
+          </ButtonItem>
+        </PanelSectionRow>
+      ))}
+      <PanelSectionRow>
+        <ButtonItem
+          layout="below"
+          onClick={() => {
+            setUiSetting("quickReplies", [...DEFAULT_QUICK_REPLIES]);
+            toaster.toast({ title: "Discordio", body: "Quick replies reset to defaults" });
+          }}
+        >
+          Reset Quick Replies to Defaults
+        </ButtonItem>
+      </PanelSectionRow>
+    </>
+  );
+}
+
 function ConversationView({ conv, onBack, focusMessage }: { conv: Conversation; onBack: () => void; focusMessage?: string }) {
+  const ui = useUiSettings();
   const [history, setHistory] = useState<History | null>(null);
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [picking, setPicking] = useState<string | null>(null);
   const [shots, setShots] = useState(false);
   const [gifs, setGifs] = useState(false);
+  const [editQuick, setEditQuick] = useState(false);
   const [replyTo, setReplyTo] = useState<{ id: string; name: string; text: string } | null>(null);
   const [editing, setEditing] = useState<{ id: string; before: string } | null>(null);
   const top = useRef<HTMLDivElement>(null);
@@ -296,6 +356,21 @@ function ConversationView({ conv, onBack, focusMessage }: { conv: Conversation; 
     }
   };
 
+  const sendQuick = async (msg: string) => {
+    if (!msg.trim() || sending) return;
+    setSending(true);
+    try {
+      const res: any = await call("send_message", conv.channel_id, msg, replyTo?.id ?? null);
+      if (res?.error) toaster.toast({ title: "Discordio", body: `Not sent: ${res.error}` });
+      else {
+        setReplyTo(null);
+        load();
+      }
+    } finally {
+      setSending(false);
+    }
+  };
+
   return (
     <>
       <PanelSectionRow>
@@ -386,6 +461,32 @@ function ConversationView({ conv, onBack, focusMessage }: { conv: Conversation; 
           </Focusable>
         </PanelSectionRow>
       )}
+      {!editing && (
+        <PanelSectionRow>
+          <div style={{ width: "100%" }}>
+            <div style={{ fontSize: 11, opacity: 0.65, marginBottom: 4 }}>Quick Replies (tap to send)</div>
+            <Focusable style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+              {ui.quickReplies.map((qr, idx) => (
+                <DialogButton
+                  key={`${idx}-${qr}`}
+                  disabled={sending}
+                  style={{ minWidth: 0, width: "auto", padding: "6px 10px", fontSize: 12, lineHeight: 1.2, height: "auto", minHeight: 32 }}
+                  onClick={() => sendQuick(qr)}
+                >
+                  {qr}
+                </DialogButton>
+              ))}
+              <DialogButton
+                style={{ minWidth: 0, width: "auto", padding: "6px 10px", fontSize: 12, lineHeight: 1.2, height: "auto", minHeight: 32, opacity: 0.85 }}
+                onClick={() => setEditQuick(!editQuick)}
+              >
+                {editQuick ? "Done" : "✎ Edit"}
+              </DialogButton>
+            </Focusable>
+          </div>
+        </PanelSectionRow>
+      )}
+      {!editing && editQuick && <QuickRepliesEditor />}
       <PanelSectionRow>
         {/* Selecting the field with A opens Steam's on-screen keyboard. */}
         <div ref={reply}>
@@ -469,6 +570,7 @@ type MessageSettings = {
 // Settings for message popups (shown by the in-game overlay).
 export function MessageSettingsPanel() {
   const [s, setS] = useState<MessageSettings | null>(null);
+  const [editQuick, setEditQuick] = useState(false);
   useEffect(() => {
     call<[], MessageSettings>("get_message_settings").then(setS).catch(() => {});
   }, []);
@@ -527,6 +629,12 @@ export function MessageSettingsPanel() {
           )}
         </>
       )}
+      <PanelSectionRow>
+        <ButtonItem layout="below" onClick={() => setEditQuick(!editQuick)}>
+          {editQuick ? "Hide Quick Replies" : "Customize Quick Replies"}
+        </ButtonItem>
+      </PanelSectionRow>
+      {editQuick && <QuickRepliesEditor />}
     </>
   );
 }

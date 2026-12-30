@@ -27,7 +27,15 @@ function useShortcuts() {
   return getBindings();
 }
 
-const LABEL: Record<Action, string> = { mic: "mic button", answer: "answer shortcut", decline: "decline shortcut" };
+const LABEL: Record<Action, string> = {
+  mic: "mic button",
+  answer: "answer shortcut",
+  decline: "decline shortcut",
+  deafen: "deafen shortcut",
+  golive: "Go Live shortcut",
+  overlay: "overlay shortcut",
+  screenshot: "screenshot shortcut",
+};
 
 // Blank: "Set Keybind" (press the buttons). Set: the keybind shows under the
 // shortcut's name, and "Reset Keybind" (press twice) clears it again.
@@ -140,6 +148,46 @@ export function CallShortcutsPanel() {
               />
             </PanelSectionRow>
             <LearnButton action={a} hint={`For example: hold Options/Start, then tap ${a === "answer" ? "R2" : "L2"}`} />
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
+const EXTRA_ACTIONS: { key: "deafen" | "golive" | "overlay" | "screenshot"; label: string; hint: string }[] = [
+  { key: "deafen", label: "Toggle Deafen", hint: "Mute both your mic and call audio with one combo" },
+  { key: "golive", label: "Toggle Go Live", hint: "Start or stop streaming your game while in a call" },
+  { key: "overlay", label: "Toggle In-Game Overlay", hint: "Quickly show or hide the Discordio overlay" },
+  { key: "screenshot", label: "Send Latest Screenshot", hint: "Sends your newest Steam screenshot to the active call chat or latest conversation" },
+];
+
+export function ExtraShortcutsPanel() {
+  const s = useShortcuts();
+  return (
+    <>
+      <PanelSectionRow>
+        <div style={{ fontWeight: 700, fontSize: "13px", marginTop: "6px" }}>Quick action shortcuts</div>
+      </PanelSectionRow>
+      <PanelSectionRow>
+        <div style={{ fontSize: "11px", opacity: 0.7 }}>
+          Optional controller combos for deafen, streaming, overlay visibility, and sharing your newest Steam screenshot.
+        </div>
+      </PanelSectionRow>
+      {EXTRA_ACTIONS.map(({ key, label, hint }) => {
+        const has = safeMask(s[key].mask) !== 0n;
+        return (
+          <div key={key}>
+            <PanelSectionRow>
+              <ToggleField
+                label={label}
+                description={has ? describe(s[key].mask) : "No keybind set"}
+                checked={s[key].enabled && has}
+                disabled={!has}
+                onChange={(v) => update(key, { enabled: v })}
+              />
+            </PanelSectionRow>
+            <LearnButton action={key} hint={hint} />
           </div>
         );
       })}

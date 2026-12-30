@@ -1,7 +1,7 @@
 import { call, toaster } from "@decky/api";
 import { ButtonItem, DialogButton, Focusable, PanelSection, PanelSectionRow, TextField, ToggleField } from "@decky/ui";
 import { FaComment, FaPhone } from "react-icons/fa";
-import { openChannelConversation, openConversationWith } from "./MessagesPanel";
+import { openChannelConversation, openConversationWith, openSavedConversation } from "./MessagesPanel";
 import { useEffect, useRef, useState } from "react";
 import { ColorButton } from "./ColorButton";
 import { Avatar, MemberRow, Member } from "./VoiceChatViews";
@@ -10,7 +10,7 @@ import { watchInOverlay, watchStream } from "../lib/watch";
 import { Favorite, isFavorite, toggleFavorite, useFavorites } from "../lib/favorites";
 import { FaEye, FaSignInAlt, FaStar } from "react-icons/fa";
 import { FriendRequests } from "./FriendRequests";
-import { serverAlias, voiceChannelAlias } from "../lib/privacyNames";
+import { personAlias, serverAlias, voiceChannelAlias } from "../lib/privacyNames";
 import { useUiSettings } from "../lib/settings";
 import { openProfile, useProfileTarget } from "../lib/profile";
 import { ProfilePanel } from "./ProfileView";
@@ -64,6 +64,7 @@ const Hint = ({ children, error }: { children: any; error?: boolean }) => (
 
 // Voice channels of one server, with who's in each and a Join button.
 function TextChannels({ guildId, guildName }: { guildId: string; guildName: string }) {
+  const [, setFavTick] = useState(0);
   const [open, setOpen] = useState(false);
   const [channels, setChannels] = useState<TextChannel[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -104,7 +105,7 @@ function TextChannels({ guildId, guildName }: { guildId: string; guildName: stri
               layout="inline"
               label={
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: c.unread && !c.muted ? 700 : 400, opacity: c.muted ? 0.6 : 1 }}>
-                  # {c.name}
+                  {isFavorite(c.id) ? "★ " : ""}# {c.name}
                   <UnreadBadge unread={c.unread} mentions={c.mentions} muted={c.muted} />
                   {(c.muted || mutes.channels[c.id]) && <MutedIcon />}
                 </span>
@@ -121,6 +122,15 @@ function TextChannels({ guildId, guildName }: { guildId: string; guildName: stri
           {actionsFor === c.id && (
             <ActionRow
               actions={[
+                {
+                  label: isFavorite(c.id) ? "Unfavorite" : "★ Favorite",
+                  onClick: () => {
+                    const on = toggleFavorite({ id: c.id, name: c.name, guild: guildName, kind: "text" });
+                    toaster.toast({ title: "Discordio", body: on ? `★ #${c.name} added to Favorites` : `#${c.name} removed from Favorites` });
+                    setActionsFor(null);
+                    setFavTick((n) => n + 1);
+                  },
+                },
                 { label: "Mark as Read", onClick: async () => { await markRead([c.id], undefined, `#${c.name}`); setActionsFor(null); load(); } },
                 {
                   label: mutes.channels[c.id] ? "Unmute Popups" : "Mute Popups",
@@ -172,7 +182,7 @@ function GuildChannels({ guildId, guildName }: { guildId: string; guildName: str
         <PanelSectionRow key={ch.id}>
           <Focusable
             onOptionsButton={() => {
-              const on = toggleFavorite({ id: ch.id, name: ch.name, guild: guildName });
+              const on = toggleFavorite({ id: ch.id, name: ch.name, guild: guildName, kind: "voice" });
               toaster.toast({ title: "Discordio", body: on ? `★ ${ch.name} added to Favorites` : `${ch.name} removed from Favorites` });
               setFavTick((n) => n + 1);
             }}
@@ -425,6 +435,9 @@ const messageFriend = (f: Friend) => {
 // A friend: A shows Call / Message, X calls, Options opens your messages.
 function FriendRow({ f, open, onToggle }: { f: Friend; open: boolean; onToggle: () => void }) {
   const [focused, setFocused] = useState(false);
+  const [, setFavTick] = useState(0);
+  const favKey = `dm-user:${f.id}`;
+  const pinned = isFavorite(favKey);
   return (
     <>
       {/* A plain row with a line under it (no grey button); lights up when selected. */}
@@ -486,6 +499,16 @@ function FriendRow({ f, open, onToggle }: { f: Friend; open: boolean; onToggle: 
                 <FaUser /> Profile
               </DialogButton>
             </div>
+            <DialogButton
+              style={{ flex: "none", minWidth: 40, width: 42, display: "flex", alignItems: "center", justifyContent: "center", padding: "10px 4px" }}
+              onClick={() => {
+                const on = toggleFavorite({ id: favKey, userId: f.id, name: f.name, avatar: f.avatar, kind: "dm" });
+                toaster.toast({ title: "Discordio", body: on ? `★ ${f.name} added to Favorites` : `${f.name} removed from Favorites` });
+                setFavTick((n) => n + 1);
+              }}
+            >
+              <FaStar color={pinned ? "#f0b232" : undefined} style={{ opacity: pinned ? 1 : 0.45 }} />
+            </DialogButton>
           </Focusable>
         </div>
       )}
@@ -526,40 +549,62 @@ function FriendRow({ f, open, onToggle }: { f: Friend; open: boolean; onToggle: 
 }
 
 
-// Favorite voice channels, at the top for one-press joining. Add or
-// remove one with the Options button on a voice channel in Servers.
+// Favorite voice channels, text channels, and DMs pinned at the top for
+// one-press access. Press Options on any item here to unpin it.
 export function FavoritesPanel() {
   const ui = useUiSettings();
   const favs = useFavorites();
   if (!favs.length) return null;
   return (
     <PanelSection title="Favorites">
-      {favs.map((f: Favorite) => (
-        <PanelSectionRow key={f.id}>
-          <Focusable
-            onOptionsButton={() => toggleFavorite(f)}
-            onOptionsActionDescription="Unfavorite"
-          >
-            <ButtonItem
-              layout="inline"
-              label={
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                  <FaStar color="#f0b232" />
-                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {ui.hideUsernames ? voiceChannelAlias(f.name) : f.name} <span style={{ opacity: 0.6, fontSize: 11 }}>· {ui.hideUsernames ? serverAlias(f.guild ?? "") : f.guild}</span>
-                  </span>
-                </span>
-              }
-              onClick={async () => {
-                const res: any = await call("join_voice", f.id);
-                report(res, `Joining ${f.name}`);
-              }}
+      {favs.map((f: Favorite) => {
+        const kind = f.kind ?? "voice";
+        const displayName =
+          kind === "voice"
+            ? ui.hideUsernames ? voiceChannelAlias(f.name) : f.name
+            : kind === "dm"
+              ? ui.hideUsernames ? personAlias(f.name) : f.name
+              : f.name.startsWith("#") ? f.name : `#${f.name}`;
+        const displayGuild = f.guild ? (ui.hideUsernames ? serverAlias(f.guild) : f.guild) : "";
+        const prefix = kind === "voice" ? "🔊 " : kind === "dm" ? "💬 " : "";
+        return (
+          <PanelSectionRow key={f.id}>
+            <Focusable
+              onOptionsButton={() => toggleFavorite(f)}
+              onOptionsActionDescription="Unfavorite"
             >
-              Join
-            </ButtonItem>
-          </Focusable>
-        </PanelSectionRow>
-      ))}
+              <ButtonItem
+                layout="inline"
+                label={
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                    <FaStar color="#f0b232" style={{ flexShrink: 0 }} />
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {prefix}{displayName}
+                      {displayGuild && <span style={{ opacity: 0.6, fontSize: 11 }}> · {displayGuild}</span>}
+                    </span>
+                  </span>
+                }
+                onClick={async () => {
+                  if (kind === "voice") {
+                    const res: any = await call("join_voice", f.id);
+                    report(res, `Joining ${displayName}`);
+                  } else if (kind === "dm") {
+                    if (f.userId) {
+                      openConversationWith({ id: f.userId, name: displayName, avatar: f.avatar ?? null });
+                    } else {
+                      openSavedConversation({ channel_id: f.id, label: displayName, is_dm: true, avatar: f.avatar ?? null });
+                    }
+                  } else {
+                    openChannelConversation({ id: f.id, name: f.name.replace(/^#/, ""), guild: f.guild });
+                  }
+                }}
+              >
+                {kind === "voice" ? "Join" : "Open"}
+              </ButtonItem>
+            </Focusable>
+          </PanelSectionRow>
+        );
+      })}
     </PanelSection>
   );
 }

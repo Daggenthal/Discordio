@@ -1,11 +1,21 @@
 import { useEffect, useState } from "react";
 
+export const DEFAULT_QUICK_REPLIES = [
+  "In a match, 2 min",
+  "Joining VC!",
+  "Ready!",
+  "GG",
+  "One sec",
+];
+
 // Small per-device UI settings kept in Steam's localStorage.
 export type UiSettings = {
   autoOpenServers: boolean;
   autoOpenFriends: boolean;
   showBadges: boolean;
   hideUsernames: boolean;
+  autoStreamerMode: boolean;
+  quickReplies: string[];
 };
 
 const DEFAULTS: UiSettings = {
@@ -14,6 +24,8 @@ const DEFAULTS: UiSettings = {
   autoOpenFriends: false,
   showBadges: true,
   hideUsernames: false,
+  autoStreamerMode: false,
+  quickReplies: DEFAULT_QUICK_REPLIES,
 };
 
 const KEY = "DISCORDIO_UI_SETTINGS";
@@ -21,9 +33,18 @@ const listeners = new Set<() => void>();
 
 export const getUiSettings = (): UiSettings => {
   try {
-    return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(KEY) || "{}") };
+    const parsed = JSON.parse(localStorage.getItem(KEY) || "{}");
+    const merged: UiSettings = { ...DEFAULTS, ...parsed };
+    if (!Array.isArray(parsed?.quickReplies)) {
+      merged.quickReplies = [...DEFAULT_QUICK_REPLIES];
+    } else {
+      merged.quickReplies = parsed.quickReplies
+        .filter((x: any) => typeof x === "string" && x.trim().length > 0)
+        .slice(0, 16);
+    }
+    return merged;
   } catch (_) {
-    return { ...DEFAULTS };
+    return { ...DEFAULTS, quickReplies: [...DEFAULT_QUICK_REPLIES] };
   }
 };
 

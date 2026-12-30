@@ -8,8 +8,9 @@ import { openProfile, useProfileTarget } from "../lib/profile";
 import { ProfilePanel } from "./ProfileView";
 import { remember, restored } from "../lib/events";
 import { GoLivePanel } from "./GoLivePanel";
+import { openChannelConversation, openSavedConversation } from "../lib/conversationNav";
 import { useEffect, useRef, useState } from "react";
-import { FaMicrophoneSlash, FaVolumeMute, FaVideo, FaPhoneSlash } from "react-icons/fa";
+import { FaComment, FaMicrophoneSlash, FaVolumeMute, FaVideo, FaPhoneSlash } from "react-icons/fa";
 import { useDeckcordState } from "../hooks/useDeckcordState";
 
 export type Member = {
@@ -166,6 +167,22 @@ export function VoiceChannelView() {
         />
       ))}
       <CamerasToggle members={voice.members} me={voice.me} />
+      <PanelSectionRow>
+        <ButtonItem
+          layout="below"
+          onClick={() => {
+            if (voice.guild_id) {
+              openChannelConversation({ id: voice.channel_id, name: voice.channel_name, guild: voice.guild_name });
+            } else {
+              openSavedConversation({ channel_id: voice.channel_id, label: voice.channel_name, is_dm: true });
+            }
+          }}
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+            <FaComment /> Open Call Chat
+          </span>
+        </ButtonItem>
+      </PanelSectionRow>
       <PipControls />
       <CallHealth />
       <GoLivePanel inCall />

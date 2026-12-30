@@ -1,4 +1,4 @@
-import { ButtonItem, DialogButton, Focusable, PanelSectionRow } from "@decky/ui";
+import { ButtonItem, DialogButton, Focusable, PanelSectionRow, ToggleField } from "@decky/ui";
 import { ColorButton } from "./ColorButton";
 import { ChoiceSlider } from "./ChoiceSlider";
 import { logSlider } from "../lib/diag";
@@ -7,7 +7,11 @@ import { useEffect, useState } from "react";
 import { FaVideo, FaStop } from "react-icons/fa";
 import { useDeckcordState } from "../hooks/useDeckcordState";
 
-type StreamSettings = { resolution: string; fps: number };
+type StreamSettings = { resolution: string; fps: number; encoder?: string; game_audio_only?: boolean };
+type StreamStatus = {
+  stream?: { running?: boolean; preset?: string; encoder?: string; audio_mode?: string; frames?: number } | null;
+  hw_encoders?: string[];
+};
 type Limits = {
   plan: string;
   max_height: number | null; // null = source / no cap
@@ -27,6 +31,11 @@ const RESOLUTIONS: { data: string; label: string; short: string; height: number 
 ];
 
 const FRAME_RATES = [5, 10, 15, 24, 30, 45, 60];
+const ENCODERS = [
+  { value: "auto", short: "Auto", label: "Auto (GPU preferred)" },
+  { value: "gpu", short: "GPU", label: "GPU hardware" },
+  { value: "cpu", short: "CPU", label: "CPU (VP8 software)" },
+];
 
 const overRes = (h: number | null, lim: Limits | null) =>
   !!lim && !lim.error && lim.max_height !== null && (h === null || h > lim.max_height);
@@ -57,7 +66,9 @@ const hasNitro = (lim: Limits | null) => !!lim && !lim.error && lim.max_height =
 // Resolution and frame rate for Go Live, with what your account allows.
 // Shown in Settings, and when you press Go Live.
 export function StreamQualityPanel() {
-  const [settings, setSettings] = useState<StreamSettings>({ resolution: "720", fps: 30 });
+  const [settings, setSettings] = useState<StreamSettings>({
+    resolution: "720", fps: 30, encoder: "auto", game_audio_only: true,
+  });
   const [limits, setLimits] = useState<Limits | null>(null);
   useEffect(() => {
     call<[], StreamSettings>("get_stream_settings").then((s) => s && setSettings(s)).catch(() => {});
@@ -73,14 +84,27 @@ export function StreamQualityPanel() {
       })
       .catch(() => {});
   }, []);
-  const save = async (resolution?: string, fps?: number) => {
-    setSettings((old) => ({ ...old, ...(resolution ? { resolution } : {}), ...(fps ? { fps } : {}) }));
+  const save = async (resolution?: string, fps?: number, encoder?: string, gameAudioOnly?: boolean) => {
+    setSettings((old) => ({
+      ...old,
+      ...(resolution ? { resolution } : {}),
+      ...(fps ? { fps } : {}),
+      ...(encoder ? { encoder } : {}),
+      ...(gameAudioOnly !== undefined ? { game_audio_only: gameAudioOnly } : {}),
+    }));
+    const label = resolution ? "Resolution" : fps ? "Frame rate" : encoder ? "Encoder" : "Game audio only";
     try {
-      const s = await call<[string | null, number | null], StreamSettings>("set_stream_settings", resolution ?? null, fps ?? null);
-      logSlider(resolution ? "Resolution" : "Frame rate", `saved; backend now has ${s?.resolution} @ ${s?.fps}`);
+      const s = await call<[string | null, number | null, string | null, boolean | null], StreamSettings>(
+        "set_stream_settings",
+        resolution ?? null,
+        fps ?? null,
+        encoder ?? null,
+        gameAudioOnly ?? null,
+      );
+      logSlider(label, `saved; backend now has ${s?.resolution} @ ${s?.fps}, enc=${s?.encoder}, game_only=${s?.game_audio_only}`);
       if (s) setSettings(s);
     } catch (e) {
-      logSlider(resolution ? "Resolution" : "Frame rate", `save failed: ${e}`);
+      logSlider(label, `save failed: ${e}`);
     }
   };
   const selected = RESOLUTIONS.find((r) => r.data === settings.resolution) ?? RESOLUTIONS[1];
@@ -137,6 +161,23 @@ export function StreamQualityPanel() {
           onChange={(v) => save(undefined, v)}
         />
       </PanelSectionRow>
+      <PanelSectionRow>
+        <ChoiceSlider
+          label="Video encoder"
+          description="GPU encoding keeps game FPS high and automatically falls back to CPU if unsupported"
+          choices={ENCODERS}
+          value={settings.encoder ?? "auto"}
+          onChange={(v) => save(undefined, undefined, v)}
+        />
+      </PanelSectionRow>
+      <PanelSectionRow>
+        <ToggleField
+          label="Game Audio Only (No Echo)"
+          description="Stream game audio without echoing Discord voices back to people in your call"
+          checked={settings.game_audio_only !== false}
+          onChange={(v) => save(undefined, undefined, undefined, v)}
+        />
+      </PanelSectionRow>
     </>
   );
 }
@@ -145,9 +186,27 @@ export function GoLivePanel({ inCall }: { inCall?: boolean } = {}) {
   const state = useDeckcordState();
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<{ text: string; error?: boolean } | null>(null);
+  const [liveInfo, setLiveInfo] = useState<StreamStatus | null>(null);
 
   const inVoice = inCall ?? (state?.vc && Object.keys(state.vc).length > 0);
   const live = !!state?.me?.is_live;
+
+  useEffect(() => {
+    if (!live) {
+      setLiveInfo(null);
+      return;
+    }
+    let alive = true;
+    const poll = () => {
+      call<[], StreamStatus>("get_stream_status").then((r) => alive && setLiveInfo(r)).catch(() => {});
+    };
+    poll();
+    const id = setInterval(poll, 4000);
+    return () => {
+      alive = false;
+      clearInterval(id);
+    };
+  }, [live]);
 
   const toggle = async () => {
     setBusy(true);
@@ -215,6 +274,19 @@ export function GoLivePanel({ inCall }: { inCall?: boolean } = {}) {
               {busy ? (live ? "Stopping..." : "Starting...") : live ? "Stop streaming" : "Go Live"}
             </span>
           </ButtonItem>
+        </PanelSectionRow>
+      )}
+      {live && liveInfo?.stream?.running && (
+        <PanelSectionRow>
+          <div style={{ fontSize: "11px", opacity: 0.78, wordBreak: "break-word" }}>
+            {liveInfo.stream.preset || "Live"}
+            {liveInfo.stream.encoder && (
+              <> · {liveInfo.stream.encoder === "vp8enc" ? "CPU" : "GPU"}</>
+            )}
+            {liveInfo.stream.audio_mode && (
+              <> · {liveInfo.stream.audio_mode === "game-only" ? "Game audio only" : liveInfo.stream.audio_mode === "silence" ? "No audio" : "All system audio"}</>
+            )}
+          </div>
         </PanelSectionRow>
       )}
       {status && (

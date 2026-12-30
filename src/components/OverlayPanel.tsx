@@ -5,7 +5,7 @@ import { PIP_FPS } from "./PipControls";
 import { useEffect, useState } from "react";
 
 type OverlaySettings = { enabled: boolean; position: string; engine: string; active: string | null; status: string; perf_overlay?: string; calls?: boolean; hold?: boolean; hide_perf?: boolean;
-  size?: string; opacity?: number; speakers_only?: boolean };
+  size?: string; opacity?: number; speakers_only?: boolean; compact?: boolean };
 
 const SIZES = [
   { value: "small", short: "Small", label: "Small" },
@@ -46,12 +46,13 @@ export function OverlayPanel() {
     setS(res);
   };
 
-  const look = async (size?: string, opacity?: number, speakersOnly?: boolean) => {
-    const res = await call<[string | null, number | null, boolean | null], OverlaySettings>(
+  const look = async (size?: string, opacity?: number, speakersOnly?: boolean, compact?: boolean) => {
+    const res = await call<[string | null, number | null, boolean | null, boolean | null], OverlaySettings>(
       "set_overlay_look",
       size ?? null,
       opacity ?? null,
-      speakersOnly ?? null
+      speakersOnly ?? null,
+      compact ?? null
     );
     setS(res);
   };
@@ -121,13 +122,21 @@ export function OverlayPanel() {
               onChange={(v) => look(undefined, undefined, v)}
             />
           </PanelSectionRow>
+          <PanelSectionRow>
+            <ToggleField
+              label="Compact mode"
+              description="Slim corner pill with only active speakers and no channel header"
+              checked={!!s.compact}
+              onChange={(v) => look(undefined, undefined, undefined, v)}
+            />
+          </PanelSectionRow>
         </>
       )}
       {(s.enabled || s.calls !== false) && (
         <PanelSectionRow>
           <ToggleField
             label="Hide Performance Overlay in Calls"
-            description="Only one overlay can show at a time, so the FPS overlay turns off during calls and comes back after. Message popups always hide it for a few seconds, then put it back."
+            description="Turn OFF to keep Steam's FPS / performance overlay visible alongside Discordio (uses Steam's overlay layer for both calls and message popups)."
             checked={s.hide_perf !== false}
             onChange={async (v) => setS(await call<[boolean], OverlaySettings>("set_overlay_hide_perf", v))}
           />

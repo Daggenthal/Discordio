@@ -7,16 +7,24 @@ import { note } from "./diag";
 // controller (DualSense, Xbox, Steam Controller, Deck), the same whatever
 // the game's Steam Input layout is. Steam's API is only a fallback.
 //
-//   mic      press: toggle mute (or hold: push to talk)
-//   answer   while a call is ringing (default: hold Options/Start + R2)
-//   decline  while a call is ringing (default: hold Options/Start + L2)
+//   mic         press: toggle mute (or hold: push to talk)
+//   answer      while a call is ringing (default: hold Options/Start + R2)
+//   decline     while a call is ringing (default: hold Options/Start + L2)
+//   deafen      press: toggle deafen
+//   golive      press: start or stop Go Live streaming
+//   overlay     press: toggle the in-game overlay
+//   screenshot  press: send the newest Steam screenshot to the active call/chat
 
-export type Action = "mic" | "answer" | "decline";
+export type Action = "mic" | "answer" | "decline" | "deafen" | "golive" | "overlay" | "screenshot";
 export type MicMode = "mute" | "ptt";
 export type Bindings = {
   mic: { enabled: boolean; mode: MicMode; mask: string };
   answer: { enabled: boolean; mask: string };
   decline: { enabled: boolean; mask: string };
+  deafen: { enabled: boolean; mask: string };
+  golive: { enabled: boolean; mask: string };
+  overlay: { enabled: boolean; mask: string };
+  screenshot: { enabled: boolean; mask: string };
 };
 
 const KEY = "DISCORDIO_SHORTCUTS";
@@ -44,11 +52,15 @@ export const DEFAULTS: Bindings = {
   mic: { enabled: false, mode: "mute", mask: "0" },
   answer: { enabled: false, mask: "0" },
   decline: { enabled: false, mask: "0" },
+  deafen: { enabled: false, mask: "0" },
+  golive: { enabled: false, mask: "0" },
+  overlay: { enabled: false, mask: "0" },
+  screenshot: { enabled: false, mask: "0" },
 };
 // What earlier builds used without saving anything, kept for people who
 // already had Discordio (so their working shortcuts don't vanish).
 const OLD_DEFAULTS: Bindings = {
-  mic: { enabled: false, mode: "mute", mask: "0" },
+  ...DEFAULTS,
   answer: { enabled: true, mask: String(bit(B.MENU) | bit(B.RT)) },
   decline: { enabled: true, mask: String(bit(B.MENU) | bit(B.LT)) },
 };
@@ -71,8 +83,17 @@ function load(): Bindings {
   } catch (_) {}
   try {
     const v = JSON.parse(localStorage.getItem(KEY) || "null");
-    if (v) out = { mic: { ...out.mic, ...v.mic }, answer: { ...out.answer, ...v.answer }, decline: { ...out.decline, ...v.decline } };
-    else {
+    if (v) {
+      out = {
+        mic: { ...out.mic, ...v.mic },
+        answer: { ...out.answer, ...v.answer },
+        decline: { ...out.decline, ...v.decline },
+        deafen: { ...out.deafen, ...v.deafen },
+        golive: { ...out.golive, ...v.golive },
+        overlay: { ...out.overlay, ...v.overlay },
+        screenshot: { ...out.screenshot, ...v.screenshot },
+      };
+    } else {
       // Earlier builds kept only the mic button.
       const old = JSON.parse(localStorage.getItem(OLD_MIC_KEY) || "null");
       if (old && typeof old.mask === "string") out.mic = { enabled: !!old.enabled, mode: old.mode === "ptt" ? "ptt" : "mute", mask: old.mask };
@@ -142,6 +163,8 @@ let unregister: (() => void) | undefined;
 let pttHeld = false;
 let ringing: string | null = null; // channel of a call ringing us
 let callBusy = false;
+let goLiveBusy = false;
+let shotBusy = false;
 let learn: { action: Action; union: bigint; armed: boolean; done: (mask: bigint) => void } | null = null;
 let learnTimer: ReturnType<typeof setTimeout> | null = null;
 let lastEvent = 0;
@@ -174,6 +197,50 @@ async function callAction(what: "answer_call" | "decline_call") {
     toaster.toast({ title: "Discordio", body: String(e) });
   } finally {
     callBusy = false;
+  }
+}
+
+async function triggerGoLive() {
+  if (goLiveBusy) return;
+  goLiveBusy = true;
+  try {
+    const res: any = await call("toggle_go_live");
+    if (res?.ok === false || res?.error) {
+      toaster.toast({ title: "Discordio", body: res?.error || "Could not toggle Go Live" });
+    } else {
+      toaster.toast({ title: "Discordio", body: res?.live ? "Go Live started" : "Stream stopped" });
+    }
+  } catch (e) {
+    toaster.toast({ title: "Discordio", body: String(e) });
+  } finally {
+    goLiveBusy = false;
+  }
+}
+
+async function triggerOverlay() {
+  try {
+    const res: any = await call("toggle_overlay");
+    toaster.toast({ title: "Discordio", body: res?.enabled ? "In-game overlay ON" : "In-game overlay OFF" });
+  } catch (e) {
+    toaster.toast({ title: "Discordio", body: String(e) });
+  }
+}
+
+async function triggerScreenshot() {
+  if (shotBusy) return;
+  shotBusy = true;
+  toaster.toast({ title: "Discordio", body: "Sending latest screenshot..." });
+  try {
+    const res: any = await call("send_latest_screenshot");
+    if (res?.error) {
+      toaster.toast({ title: "Discordio", body: `Screenshot not sent: ${res.error}` });
+    } else {
+      toaster.toast({ title: "Discordio", body: `Screenshot sent to ${res?.channel || "chat"}` });
+    }
+  } catch (e) {
+    toaster.toast({ title: "Discordio", body: String(e) });
+  } finally {
+    shotBusy = false;
   }
 }
 
@@ -241,19 +308,35 @@ function processMask(device: string, now: bigint) {
     }
     if (bindings.mic.enabled) {
       const e = edge(now, before, bindings.mic.mask);
-      if (!e) return;
-      if (bindings.mic.mode === "mute") {
-        if (e === 1 && once("mute")) call("toggle_mute").catch(() => {});
-      } else if ((e === 1) !== pttHeld) {
-        pttHeld = e === 1;
-        call("set_ptt", pttHeld).catch(() => {});
+      if (e) {
+        if (bindings.mic.mode === "mute") {
+          if (e === 1 && once("mute")) call("toggle_mute").catch(() => {});
+        } else if ((e === 1) !== pttHeld) {
+          pttHeld = e === 1;
+          call("set_ptt", pttHeld).catch(() => {});
+        }
       }
+    }
+    if (bindings.deafen.enabled && edge(now, before, bindings.deafen.mask) === 1 && once("deafen")) {
+      call("toggle_deafen").catch(() => {});
+      toaster.toast({ title: "Discordio", body: "Deafen toggled" });
+    }
+    if (bindings.golive.enabled && edge(now, before, bindings.golive.mask) === 1 && once("golive")) {
+      triggerGoLive();
+    }
+    if (bindings.overlay.enabled && edge(now, before, bindings.overlay.mask) === 1 && once("overlay")) {
+      triggerOverlay();
+    }
+    if (bindings.screenshot.enabled && edge(now, before, bindings.screenshot.mask) === 1 && once("screenshot")) {
+      triggerScreenshot();
     }
   }
 }
 
 function anyEnabled() {
-  return (bindings.mic.enabled && safeMask(bindings.mic.mask) !== 0n) || bindings.answer.enabled || bindings.decline.enabled;
+  return (["mic", "answer", "decline", "deafen", "golive", "overlay", "screenshot"] as const).some(
+    (k) => bindings[k].enabled && safeMask(bindings[k].mask) !== 0n
+  );
 }
 
 const onPad = (d: any) => {

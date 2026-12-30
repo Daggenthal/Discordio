@@ -534,9 +534,15 @@ class Overlay:
             opacity = max(0.3, min(1.0, float(100 if op_val is None else op_val) / 100.0))
         except (TypeError, ValueError):
             opacity = 1.0
-        if voice and settings.get("overlay_speakers_only"):
+        compact = bool(settings.get("overlay_compact"))
+        if voice and (settings.get("overlay_speakers_only") or compact):
             talking = [m for m in voice.get("members", []) if m.get("speaking")]
-            voice = {**voice, "members": talking} if talking else None
+            if talking:
+                voice = {**voice, "members": talking}
+            elif compact and (state.get("me") or {}).get("live"):
+                voice = {**voice, "members": []}
+            else:
+                voice = None
         cr.push_group()
         panel_h = self.draw_voice(cr, state, voice, settings) if voice else 0
         self.draw_messages(cr, state.get("messages") or [], settings, panel_h)
@@ -548,6 +554,36 @@ class Overlay:
         """The voice panel. Returns its height (to stack message cards below it)."""
         s = self.scale
         members = voice.get("members") or []
+        compact = bool(settings.get("overlay_compact"))
+        me = state.get("me") or {}
+        if compact:
+            pad = 6 * s
+            row_h = 26 * s
+            w = 210 * s
+            live_only = not members and me.get("live")
+            h = (28 * s if live_only else len(members) * row_h + 2 * pad)
+            pos = settings.get("overlay_position") or "top-left"
+            x = MARGIN * s if "left" in pos else self.screen_w - w - MARGIN * s
+            y = MARGIN * s if "top" in pos else self.screen_h - h - MARGIN * s
+            self.rounded(cr, x, y, w, h, 8 * s)
+            cr.set_source_rgba(0.07, 0.07, 0.08, 0.68)
+            cr.fill()
+            if live_only:
+                self.tag(cr, "LIVE", x + w - pad, y + 6 * s, s, RED)
+                cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+                cr.set_font_size(12 * s)
+                cr.set_source_rgba(1, 1, 1, 0.9)
+                self.text(cr, voice.get("channel_name") or "Live", x + pad, y + 18 * s, w - 58 * s)
+                return h
+            ry = y + pad
+            for data in members:
+                m = self.members.get(data["id"])
+                off = (m.y if m else 0) * s * 0.5
+                alpha = m.alpha if m else IDLE_ALPHA
+                self.member_row(cr, data, x + pad, ry, w - 2 * pad, off, alpha, s, row_h=row_h, avatar_sz=20)
+                ry += row_h
+            return h
+
         w = WIDTH * s
         header_h = 44 * s
         h = header_h + len(members) * ROW_H * s + PAD * s
@@ -565,7 +601,6 @@ class Overlay:
         cr.set_font_size(14 * s)
         cr.set_source_rgba(1, 1, 1, 0.95)
         right = x + w - PAD * s
-        me = state.get("me") or {}
         if me.get("live"):
             right = self.tag(cr, "LIVE", right, y + 9 * s, s, RED) - 6 * s
         self.text(cr, voice.get("channel_name") or "Voice", x + PAD * s, y + 20 * s, right - x - PAD * s)
@@ -697,17 +732,18 @@ class Overlay:
             cr.set_source_rgba(1, 1, 1, 0.5 * a)
             self.text(cr, m.get("hint") or "Reply from Discordio in the Quick Access Menu", text_x, ty, text_w)
 
-    def member_row(self, cr, m, x, y, w, off, alpha, s):
-        size = int(AVATAR * s)
-        ax, ay = x, y + (ROW_H * s - size) / 2 + off
+    def member_row(self, cr, m, x, y, w, off, alpha, s, row_h=None, avatar_sz=AVATAR):
+        rh = row_h if row_h is not None else ROW_H * s
+        size = int(avatar_sz * s)
+        ax, ay = x, y + (rh - size) / 2 + off
         cx, cy, r = ax + size / 2, ay + size / 2, size / 2
 
         # Speaking ring
         if m.get("speaking"):
             cr.new_path()  # don't connect to the last text position
-            cr.arc(cx, cy, r + 2.5 * s, 0, 2 * math.pi)
+            cr.arc(cx, cy, r + 2.2 * s, 0, 2 * math.pi)
             cr.set_source_rgba(*GREEN, 1)
-            cr.set_line_width(2.5 * s)
+            cr.set_line_width(2.2 * s)
             cr.stroke()
 
         # Avatar, clipped to a circle
@@ -726,21 +762,21 @@ class Overlay:
 
         # Status tags on the right
         right = x + w
-        cy_tag = y + (ROW_H * s - 16 * s) / 2
+        cy_tag = y + (rh - 16 * s) / 2
         if m.get("live"):
             right = self.tag(cr, "LIVE", right, cy_tag, s, RED) - 4 * s
         if m.get("deafened"):
             right = self.tag(cr, "DEAF", right, cy_tag, s, RED, filled=False) - 4 * s
         elif m.get("muted"):
-            right = self.mic_off(cr, right, y + ROW_H * s / 2, s) - 4 * s
+            right = self.mic_off(cr, right, y + rh / 2, s) - 4 * s
 
         # Name
         cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL,
                             cairo.FONT_WEIGHT_BOLD if m.get("speaking") else cairo.FONT_WEIGHT_NORMAL)
-        cr.set_font_size(13 * s)
+        cr.set_font_size((12 if avatar_sz < AVATAR else 13) * s)
         cr.set_source_rgba(1, 1, 1, max(alpha, 0.7))
-        nx = ax + size + 8 * s
-        self.text(cr, m.get("name") or "", nx, y + ROW_H * s / 2 + 4.5 * s + off * 0.5, right - nx - 4 * s)
+        nx = ax + size + (6 if avatar_sz < AVATAR else 8) * s
+        self.text(cr, m.get("name") or "", nx, y + rh / 2 + 4 * s + off * 0.5, right - nx - 4 * s)
 
     # -- primitives
 
