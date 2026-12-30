@@ -22,11 +22,13 @@ export function DisconnectButton() {
       onMouseLeave={() => setHovered(false)}
       {...({ onGamepadFocus: on, onGamepadBlur: off } as any)}
       style={{
-        height: "40px",
-        width: "40px",
+        height: "36px",
+        width: "36px",
         minWidth: 0,
-        padding: "10px 12px",
-        marginRight: "10px",
+        padding: 0,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
         background: "#da373c",
         color: "#fff",
         cursor: "pointer",

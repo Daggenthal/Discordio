@@ -7,7 +7,7 @@ import { SystemInfo, steamSystemInfo } from "./SystemInfo";
 import { addEventListener, call, removeEventListener, toaster } from "@decky/api";
 import { useEffect, useState } from "react";
 import { ChoiceSlider } from "./ChoiceSlider";
-import { getSliderLog, sliderLogEnabled, setSliderLogEnabled, getDiag, subscribeDiag, DiagEntry } from "../lib/diag";
+import { clearSliderLog, getSliderLog, sliderLogEnabled, setSliderLogEnabled, getDiag, subscribeDiag, DiagEntry } from "../lib/diag";
 import { BoundsMode, getBoundsMode, setBoundsMode } from "../lib/view";
 import { micStatus } from "../lib/mic";
 
@@ -16,6 +16,7 @@ type Diagnostics = {
   version: string;
   components: Component[];
   errors: { time: number; component: string; message: string }[];
+  log_count?: number;
   bridge: any;
   capture: { running: boolean; port: number; status: any; last_exit: number | null };
   show_private?: boolean;
@@ -56,6 +57,8 @@ export function DiagnosticsPanel() {
   useEffect(() => on("collapse-all", () => setOpen(false)), []);
   const [tests, setTests] = useState<TestResult[] | null>(null);
   const [testing, setTesting] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [logEpoch, setLogEpoch] = useState(0);
   const [qam, setQam] = useState<DiagEntry[]>(getDiag());
   const [bounds, setBounds] = useState<BoundsMode>(getBoundsMode());
 
@@ -94,6 +97,21 @@ export function DiagnosticsPanel() {
     } finally {
       setTesting(false);
       load();
+    }
+  };
+
+  const clearLogs = async () => {
+    setClearing(true);
+    try {
+      clearSliderLog();
+      await call("clear_diagnostics_logs");
+      setLogEpoch((n) => n + 1);
+      await load();
+      toaster.toast({ title: "Discordio", body: "Logs cleared — ready for a fresh capture" });
+    } catch (e) {
+      toaster.toast({ title: "Discordio", body: `Couldn't clear logs: ${e}` });
+    } finally {
+      setClearing(false);
     }
   };
 
@@ -223,6 +241,20 @@ export function DiagnosticsPanel() {
           )}
 
           <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              disabled={clearing}
+              onClick={clearLogs}
+              description={
+                typeof d?.log_count === "number"
+                  ? `${d.log_count} log line${d.log_count === 1 ? "" : "s"} buffered · Clears plugin logs, recent errors, capture & slider logs`
+                  : "Clears plugin logs, recent errors, capture & slider logs to start a fresh capture"
+              }
+            >
+              {clearing ? "Clearing logs..." : "Clear logs"}
+            </ButtonItem>
+          </PanelSectionRow>
+          <PanelSectionRow>
             <ButtonItem layout="below" onClick={exportReport} description="Writes discordio-report.txt to your home folder, to share when asking for help">
               Export report
             </ButtonItem>
@@ -261,7 +293,7 @@ export function DiagnosticsPanel() {
               }}
             />
           </PanelSectionRow>
-          <CaptureLog />
+          <CaptureLog refreshKey={logEpoch} />
           {d && (
             <PanelSectionRow>
               <div style={{ ...small, opacity: 0.6 }}>
@@ -277,14 +309,14 @@ export function DiagnosticsPanel() {
 }
 
 // Last lines from the screen-capture helper.
-function CaptureLog() {
+function CaptureLog({ refreshKey }: { refreshKey: number }) {
   const [log, setLog] = useState<{ running: boolean; lines: string[] } | null>(null);
   useEffect(() => {
     const load = () => call<[], { running: boolean; lines: string[] }>("get_capture_log").then(setLog).catch(() => {});
     load();
     const t = setInterval(load, 2000);
     return () => clearInterval(t);
-  }, []);
+  }, [refreshKey]);
   if (!log) return null;
   return (
     <PanelSectionRow>

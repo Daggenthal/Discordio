@@ -1,8 +1,12 @@
 import { call } from "@decky/api";
 import { DialogButton, Focusable, PanelSection, PanelSectionRow } from "@decky/ui";
 import { useEffect, useRef, useState } from "react";
+import { useDeckcordState } from "../hooks/useDeckcordState";
+import { useInteractive } from "../lib/pointer";
 import { closeProfile } from "../lib/profile";
 import { useUiSettings } from "../lib/settings";
+import { BadgeStrip } from "./Badges";
+import { StatusPanel, UserStatus } from "./StatusPanel";
 
 type Profile = {
   id: string; me: boolean; name: string; username: string | null; avatar: string | null; decoration: string | null;
@@ -28,7 +32,7 @@ function Block({ children, pad = true }: { children: any; pad?: boolean }) {
         onActivate={() => {}}
         {...({ onGamepadFocus: () => setF(true), onGamepadBlur: () => setF(false) } as any)}
         style={{
-          borderRadius: 8, padding: pad ? "6px 8px" : 0, margin: pad ? "0 -8px" : 0,
+          borderRadius: 8, padding: pad ? "4px 6px" : 0, margin: pad ? "0 -6px" : 0,
           background: f ? "rgba(255,255,255,0.1)" : "transparent",
           boxShadow: f ? "0 0 0 2px rgba(255,255,255,0.8)" : "none",
         }}
@@ -45,29 +49,113 @@ const Wrap = ({ inline, title, children }: { inline: boolean; title: string; chi
 
 const head = { fontSize: 12, fontWeight: 700, opacity: 0.75, marginBottom: 3 } as const;
 
+function AvatarStatusDot({
+  color,
+  ring,
+  editable,
+  onToggle,
+}: {
+  color: string;
+  ring: string;
+  editable: boolean;
+  onToggle: () => void;
+}) {
+  const { highlighted, props } = useInteractive(editable ? onToggle : undefined);
+  if (!editable) {
+    return (
+      <span
+        style={{
+          position: "absolute", right: 2, bottom: 2, width: 18, height: 18, borderRadius: "50%",
+          background: color, border: `4px solid ${ring}`, boxSizing: "border-box",
+        }}
+      />
+    );
+  }
+  return (
+    <Focusable
+      {...props}
+      title="Change status"
+      onOKActionDescription="Change Status"
+      style={{
+        position: "absolute", right: -1, bottom: -1, width: 24, height: 24, borderRadius: "50%",
+        display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer",
+      }}
+    >
+      <span
+        style={{
+          width: 18, height: 18, borderRadius: "50%",
+          background: color, border: `4px solid ${ring}`, boxSizing: "border-box",
+          boxShadow: highlighted ? "0 0 0 2px #fff, 0 0 8px rgba(255,255,255,0.65)" : "none",
+          transition: "box-shadow .1s",
+        }}
+      />
+    </Focusable>
+  );
+}
+
+function CustomStatusBubble({
+  custom,
+  editable,
+  open,
+  onToggle,
+}: {
+  custom: { text: string; emoji: string | null };
+  editable: boolean;
+  open: boolean;
+  onToggle: () => void;
+}) {
+  const { highlighted, props } = useInteractive(editable ? onToggle : undefined);
+  const content = (
+    <>
+      {custom.emoji && (custom.emoji.startsWith("http") ? <img src={custom.emoji} style={{ width: 16, height: 16, flex: "none" }} /> : <span>{custom.emoji}</span>)}
+      <span style={{ wordBreak: "break-word", flex: 1, minWidth: 0 }}>{custom.text}</span>
+      {editable && <span style={{ opacity: highlighted || open ? 0.9 : 0.45, fontSize: 11, flex: "none" }}>✎</span>}
+    </>
+  );
+  if (!editable) {
+    return (
+      <div style={{ marginTop: 6, background: "rgba(0,0,0,0.25)", borderRadius: 8, padding: "5px 8px", fontSize: 12, lineHeight: 1.35, display: "flex", gap: 6, alignItems: "center" }}>
+        {content}
+      </div>
+    );
+  }
+  return (
+    <Focusable
+      {...props}
+      title="Change status"
+      onOKActionDescription="Change Status"
+      style={{
+        marginTop: 6, borderRadius: 8, padding: "5px 8px", fontSize: 12, lineHeight: 1.35,
+        display: "flex", gap: 6, alignItems: "center", cursor: "pointer", userSelect: "none",
+        background: highlighted ? "rgba(255,255,255,0.16)" : "rgba(0,0,0,0.25)",
+        boxShadow: highlighted ? "0 0 0 2px rgba(255,255,255,0.8)" : "none",
+        transition: "background .1s, box-shadow .1s",
+      }}
+    >
+      {content}
+    </Focusable>
+  );
+}
+
 // Discord-style profile, inside the Quick Access Menu.
 export function ProfilePanel({ userId, inline }: { userId: string | null; inline?: boolean }) {
   const ui = useUiSettings();
+  const deckState = useDeckcordState();
   const [p, setP] = useState<Profile | null>(null);
-  const [badgeHover, setBadgeHover] = useState<number | null>(null);
-  const [badgeFocus, setBadgeFocus] = useState<number | null>(null);
-  const [badgePin, setBadgePin] = useState<number | null>(null);
-  const lastBadgeToggle = useRef(0);
+  const [statusOpen, setStatusOpen] = useState(false);
+  const [liveStatus, setLiveStatus] = useState<UserStatus | null>(null);
   const backRef = useRef<HTMLDivElement>(null);
 
-  const toggleBadge = (i: number) => {
-    const now = Date.now();
-    if (now - lastBadgeToggle.current < 180) return;
-    lastBadgeToggle.current = now;
-    setBadgePin((cur) => (cur === i ? null : i));
-  };
-  const badge = badgeHover ?? badgeFocus ?? badgePin;
+  useEffect(() => {
+    if (deckState?.status) setLiveStatus(deckState.status);
+  }, [deckState?.status]);
 
   useEffect(() => {
     let alive = true;
     let t1: ReturnType<typeof setTimeout> | null = null;
     let t2: ReturnType<typeof setTimeout> | null = null;
     setP(null);
+    setStatusOpen(false);
     const focusTop = () => {
       if (!alive) return;
       try {
@@ -104,26 +192,47 @@ export function ProfilePanel({ userId, inline }: { userId: string | null; inline
     </PanelSectionRow>
   );
 
+  const myStatus: UserStatus | null = p?.me
+    ? liveStatus ?? {
+        status: p.status,
+        custom: p.custom?.text ?? null,
+        emoji: p.custom?.emoji
+          ? (p.custom.emoji.startsWith("http") ? { url: p.custom.emoji } : { text: p.custom.emoji })
+          : null,
+      }
+    : null;
+  const displayStatus = p?.me && myStatus ? myStatus.status : (p?.status ?? "offline");
+  const displayCustom = p?.me && myStatus
+    ? (myStatus.custom || myStatus.emoji
+        ? { text: myStatus.custom ?? "", emoji: myStatus.emoji?.url ?? myStatus.emoji?.text ?? null }
+        : null)
+    : (p?.custom ?? null);
+  const toggleStatus = () => setStatusOpen((o) => !o);
+  const handleBack = () => {
+    if (statusOpen) setStatusOpen(false);
+    else closeProfile();
+  };
+
   return (
     <Focusable
-      // B or Escape closes the profile (back to the menu), it doesn't leave Discordio.
+      // B or Escape closes the status editor first if open, otherwise closes the profile.
       onKeyDown={(e: any) => {
         if (e?.key === "Escape") {
           e?.preventDefault?.();
           e?.stopPropagation?.();
-          closeProfile();
+          handleBack();
         }
       }}
       onCancelButton={(e: any) => {
         try {
           e?.stopPropagation?.();
         } catch (_) {}
-        closeProfile();
+        handleBack();
       }}
-      onCancelActionDescription="Back"
+      onCancelActionDescription={statusOpen ? "Close Status" : "Back"}
     >
     <Wrap inline={!!inline} title={p?.me ? "Your Profile" : "Profile"}>
-      <div ref={backRef} style={{ height: 8 }} />
+      <div ref={backRef} style={{ height: 2 }} />
       {(!p || p.error) && back}
       {!p && <PanelSectionRow><div style={{ fontSize: 12, opacity: 0.7 }}>Loading profile...</div></PanelSectionRow>}
       {p?.error && <PanelSectionRow><div style={{ fontSize: 12, color: "#ff6b6b" }}>Couldn't load the profile: {p.error}</div></PanelSectionRow>}
@@ -132,7 +241,7 @@ export function ProfilePanel({ userId, inline }: { userId: string | null; inline
         // the way Discord does so the text stays readable.
         <div
           style={{
-            borderRadius: 12, overflow: "hidden", padding: "0 14px 12px", margin: "4px 0",
+            borderRadius: 12, overflow: "hidden", padding: "0 12px 10px", margin: "2px 0",
             background: p.theme
               ? `linear-gradient(rgba(0,0,0,0.45), rgba(0,0,0,0.45)), linear-gradient(180deg, ${c1}, ${c2})`
               : "#2b2d31",
@@ -140,20 +249,25 @@ export function ProfilePanel({ userId, inline }: { userId: string | null; inline
         >
           {/* Card top: banner, avatar with decoration, name, tag and badges */}
           <PanelSectionRow>
-            <div style={{ overflow: "hidden", margin: "0 -14px" }}>
-              <div style={{ height: 96, background: p.banner ? `center / cover no-repeat url(${p.banner})` : p.banner_color || c1 || "#5865f2" }} />
-              <div style={{ position: "relative", height: 40 }}>
-                <div style={{ position: "absolute", top: -40, left: 12, width: 80, height: 80 }}>
-                  <div style={{ width: 80, height: 80, borderRadius: "50%", border: `5px solid ${ring}`, boxSizing: "border-box", overflow: "hidden", background: "#111" }}>
+            <div style={{ overflow: "hidden", margin: "0 -12px" }}>
+              <div style={{ height: 78, background: p.banner ? `center / cover no-repeat url(${p.banner})` : p.banner_color || c1 || "#5865f2" }} />
+              <div style={{ position: "relative", height: 34 }}>
+                <div style={{ position: "absolute", top: -34, left: 12, width: 68, height: 68 }}>
+                  <div style={{ width: 68, height: 68, borderRadius: "50%", border: `4px solid ${ring}`, boxSizing: "border-box", overflow: "hidden", background: "#111" }}>
                     {p.avatar && <img src={p.avatar} style={{ width: "100%", height: "100%", objectFit: "cover" }} />}
                   </div>
-                  {p.decoration && <img src={p.decoration} style={{ position: "absolute", inset: -9, width: 98, height: 98, pointerEvents: "none" }} />}
-                  <span style={{ position: "absolute", right: 2, bottom: 2, width: 18, height: 18, borderRadius: "50%", background: STATUS[p.status] || STATUS.offline, border: `4px solid ${ring}`, boxSizing: "border-box" }} />
+                  {p.decoration && <img src={p.decoration} style={{ position: "absolute", inset: -8, width: 84, height: 84, pointerEvents: "none" }} />}
+                  <AvatarStatusDot
+                    color={STATUS[displayStatus] || STATUS.offline}
+                    ring={ring}
+                    editable={!!p.me}
+                    onToggle={toggleStatus}
+                  />
                 </div>
               </div>
-              <div style={{ padding: "4px 14px 12px", color: "#fff" }}>
-                <div style={{ fontSize: 20, fontWeight: 800, wordBreak: "break-word" }}>{p.name}</div>
-                <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, marginTop: 4, fontSize: 12 }}>
+              <div style={{ padding: "2px 12px 8px", color: "#fff" }}>
+                <div style={{ fontSize: 18, fontWeight: 800, wordBreak: "break-word" }}>{p.name}</div>
+                <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, marginTop: 2, fontSize: 12 }}>
                   {p.username && !ui.hideUsernames && <span style={{ opacity: 0.9 }}>{p.username}</span>}
                   {p.pronouns && <span style={{ opacity: 0.7 }}>· {p.pronouns}</span>}
                   {p.tag?.text && (
@@ -163,54 +277,30 @@ export function ProfilePanel({ userId, inline }: { userId: string | null; inline
                     </span>
                   )}
                 </div>
-                {p.custom && (p.custom.text || p.custom.emoji) && (
-                  <div style={{ marginTop: 8, background: "rgba(0,0,0,0.25)", borderRadius: 10, padding: "7px 10px", fontSize: 12, lineHeight: 1.4, display: "flex", gap: 6 }}>
-                    {p.custom.emoji && (p.custom.emoji.startsWith("http") ? <img src={p.custom.emoji} style={{ width: 16, height: 16, flex: "none" }} /> : <span>{p.custom.emoji}</span>)}
-                    <span style={{ wordBreak: "break-word" }}>{p.custom.text}</span>
-                  </div>
+                {displayCustom && (displayCustom.text || displayCustom.emoji) && (
+                  <CustomStatusBubble
+                    custom={displayCustom}
+                    editable={!!p.me}
+                    open={statusOpen}
+                    onToggle={toggleStatus}
+                  />
                 )}
               </div>
             </div>
           </PanelSectionRow>
+          {p.me && (
+            <StatusPanel
+              status={myStatus}
+              open={statusOpen}
+              onOpenChange={setStatusOpen}
+              onChanged={(now) => now && setLiveStatus(now)}
+              jumpOnSave={false}
+            />
+          )}
           {/* Badges: hover, focus, or click one to read it */}
           {!!p.badges.length && (
             <PanelSectionRow>
-              <Focusable style={{ display: "flex", flexWrap: "wrap", gap: 4 }} flow-children="row">
-                {p.badges.map((b, i) => (
-                  <Focusable
-                    key={b.id}
-                    tabIndex={0}
-                    title={b.description}
-                    onActivate={() => toggleBadge(i)}
-                    onClick={(e: any) => {
-                      e?.stopPropagation?.();
-                      toggleBadge(i);
-                    }}
-                    onKeyDown={(e: any) => {
-                      if (e?.key === "Enter" || e?.key === " ") {
-                        e?.preventDefault?.();
-                        toggleBadge(i);
-                      }
-                    }}
-                    onMouseEnter={() => setBadgeHover(i)}
-                    onMouseLeave={() => setBadgeHover((h) => (h === i ? null : h))}
-                    onFocus={() => setBadgeFocus(i)}
-                    onBlur={() => setBadgeFocus((f) => (f === i ? null : f))}
-                    {...({ onGamepadFocus: () => setBadgeFocus(i), onGamepadBlur: () => setBadgeFocus((f) => (f === i ? null : f)) } as any)}
-                    style={{
-                      width: 30, height: 30, borderRadius: 8, display: "flex", alignItems: "center", justifyContent: "center",
-                      cursor: "pointer",
-                      border: badge === i ? "2px solid #fff" : "2px solid transparent", boxSizing: "border-box",
-                      background: badge === i ? "rgba(255,255,255,0.15)" : "transparent",
-                    }}
-                  >
-                    {b.icon && <img src={b.icon} alt={b.description} style={{ width: 20, height: 20, pointerEvents: "none" }} />}
-                  </Focusable>
-                ))}
-              </Focusable>
-              {badge !== null && p.badges[badge] && (
-                <div style={{ fontSize: 12, marginTop: 6, lineHeight: 1.35 }}>{p.badges[badge].description}</div>
-              )}
+              <BadgeStrip badges={p.badges} />
             </PanelSectionRow>
           )}
           {p.playing.map((a, i) => (

@@ -111,7 +111,9 @@
         let player = null;
         try { player = Vencord.Webpack.findByProps("playSound", "createSound"); } catch (_) { }
         if (player && typeof player.createSound === "function") {
-            const s = player.createSound("call_calling", "call_calling", 0.6);
+            const s = player.createSound.length >= 3
+                ? player.createSound("call_calling", undefined, 0.6)
+                : player.createSound("call_calling", 0.6);
             try {
                 if (typeof s.play === "function") s.play();
                 setTimeout(() => { try { s.stop ? s.stop() : s.pause && s.pause(); } catch (_) { } }, 2500);
@@ -138,6 +140,43 @@
         osc.stop(ctx.currentTime + 0.4);
         setTimeout(() => ctx.close().catch(() => { }), 800);
         return { ok: true, how: "a short beep (Discord's sound player wasn't found)", ...status() };
+    }
+
+    async function playFallbackDing(volume = 0.16) {
+        try {
+            const AC = window.AudioContext || window.webkitAudioContext;
+            if (!AC) return false;
+            const ctx = new AC();
+            if (ctx.state === "suspended") await ctx.resume().catch(() => { });
+            if (ctx.state !== "running") {
+                ctx.close().catch(() => { });
+                return false;
+            }
+            const t0 = ctx.currentTime;
+            const tone = (freq, start, dur, gainPeak) => {
+                const osc = ctx.createOscillator();
+                const g = ctx.createGain();
+                osc.type = "sine";
+                osc.frequency.setValueAtTime(freq, start);
+                g.gain.setValueAtTime(0.0001, start);
+                g.gain.linearRampToValueAtTime(gainPeak, start + 0.012);
+                g.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+                osc.connect(g).connect(ctx.destination);
+                osc.start(start);
+                osc.stop(start + dur + 0.02);
+            };
+            // Soft two-note chime so message alerts are audible even if Discord's player fails.
+            tone(783.99, t0, 0.09, volume);          // G5
+            tone(1046.5, t0 + 0.075, 0.14, volume);  // C6
+            lastSoundAt = Date.now();
+            stats.played++;
+            setTimeout(() => ctx.close().catch(() => { }), 450);
+            return true;
+        } catch (e) {
+            stats.failed++;
+            stats.last = `fallback chime: ${e}`;
+            return false;
+        }
     }
 
     D.method("soundStatus", () => status());
@@ -399,5 +438,5 @@
         } catch (_) { }
     }
 
-    D.media = { playedSince: (t) => lastSoundAt >= t, trackIds, keepFlowing, status, rtcStats, pin, latestRemoteVideo, remoteVideoCandidates };
+    D.media = { playedSince: (t) => lastSoundAt >= t, playFallbackDing, trackIds, keepFlowing, status, rtcStats, pin, latestRemoteVideo, remoteVideoCandidates };
 })();

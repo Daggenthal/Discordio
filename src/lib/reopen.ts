@@ -19,17 +19,20 @@ export function clearUpdating() {
 }
 
 export function openDiscordio() {
+  const selectPlugin = () => {
+    try {
+      const loader = (window as any).DeckyPluginLoader;
+      loader?.deckyState?.setActivePlugin?.("Discordio");
+    } catch (_) {}
+  };
   try {
     Navigation.OpenQuickAccessMenu(999 as any); // the Decky tab
   } catch (_) {}
   // Straight into Discordio rather than Decky's plugin list, when Decky
   // exposes that (it's internal, so this may not exist on every version).
-  setTimeout(() => {
-    try {
-      const loader = (window as any).DeckyPluginLoader;
-      loader?.deckyState?.setActivePlugin?.("Discordio");
-    } catch (_) {}
-  }, 300);
+  // Try immediately (if QAM is already open) and again once the QAM finishes mounting.
+  selectPlugin();
+  setTimeout(selectPlugin, 300);
 }
 
 // Called when the plugin loads: reopen if we were just updated.

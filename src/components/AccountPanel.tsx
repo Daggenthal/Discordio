@@ -10,7 +10,7 @@ type Accounts = { me: { id: string; name: string; avatar: string | null } | null
 
 // Who you're logged in as, switching between the accounts Discord
 // remembers, adding one, and logging out.
-export function AccountPanel() {
+export function AccountPanel({ showHeading = true }: { showHeading?: boolean }) {
   const ui = useUiSettings();
   const [a, setA] = useState<Accounts | null>(null);
   const [handle, setHandle] = useState<string | null>(null);
@@ -62,9 +62,11 @@ export function AccountPanel() {
 
   return (
     <>
-      <PanelSectionRow>
-        <div style={{ fontWeight: 700, fontSize: "13px", marginTop: "14px" }}>Account</div>
-      </PanelSectionRow>
+      {showHeading && (
+        <PanelSectionRow>
+          <div style={{ fontWeight: 700, fontSize: "12.5px", marginTop: "2px" }}>Account</div>
+        </PanelSectionRow>
+      )}
       {a.me && (
         <PanelSectionRow>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>

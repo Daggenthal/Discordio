@@ -1574,11 +1574,48 @@
     // Discord's sound files load the first time they play, and now and then a
     // sound just didn't come out. Play them once silently at startup so
     // they're ready, and check that a ring or message ding really played.
+    let soundPlayerCache = null;
+    function getSoundPlayer() {
+        if (soundPlayerCache) return soundPlayerCache;
+        const P = props("playSound", "createSound") || props("createSound") || props("playSound");
+        if (P) soundPlayerCache = P;
+        return P;
+    }
     function discordSound(name, volume) {
-        const P = props("playSound", "createSound");
-        if (!P || !P.createSound) return null;
-        const s = P.createSound(name, name, volume);
-        return s;
+        const P = getSoundPlayer();
+        if (!P || typeof P.createSound !== "function") return null;
+        try {
+            // Discord's createSound signature has varied between (name, volume) and (name, soundpack, volume).
+            return P.createSound.length >= 3 ? P.createSound(name, undefined, volume) : P.createSound(name, volume);
+        } catch (_) {
+            try {
+                return P.createSound(name, volume);
+            } catch (e) {
+                warn(`createSound(${name})`, e);
+                return null;
+            }
+        }
+    }
+    function playDiscordSound(name, volume) {
+        const P = getSoundPlayer();
+        if (P && typeof P.playSound === "function") {
+            try {
+                P.playSound(name, volume);
+                return true;
+            } catch (e) {
+                warn(`playSound(${name})`, e);
+            }
+        }
+        const s = discordSound(name, volume);
+        if (s && typeof s.play === "function") {
+            try {
+                s.play();
+                return true;
+            } catch (e) {
+                warn(`sound.play(${name})`, e);
+            }
+        }
+        return false;
     }
     function warmSounds() {
         for (const name of ["message1", "call_ringing"]) {
@@ -1599,16 +1636,16 @@
         } catch (_) { return false; }
     }
     // Didn't hear anything? Unlock sound again and play it ourselves.
-    function makeSureItPlayed(since, retry, what) {
+    function makeSureItPlayed(since, retry, what, delayMs = 1500) {
         setTimeout(() => {
             try {
                 const media = window.DISCORDIO && window.DISCORDIO.media;
                 if (!media || media.playedSince(since)) return;
                 log(`${what} didn't play, trying again`);
                 emit("sound_blocked", { sound: what });
-                setTimeout(retry, 250);
+                setTimeout(retry, 200);
             } catch (_) { }
-        }, 1500);
+        }, delayMs);
     }
     function messageDing(msg, ch) {
         try {
@@ -1618,9 +1655,21 @@
             if (discordMuted(ch && ch.guild_id, msg.channel_id)) return;
             const since = Date.now();
             makeSureItPlayed(since, () => {
-                const s = discordSound("message1", 0.4);
-                s && s.play && s.play();
-            }, "message sound");
+                const media = window.DISCORDIO && window.DISCORDIO.media;
+                const retryAt = Date.now();
+                const started = playDiscordSound("message1", 0.5);
+                if (!started) {
+                    log("message sound: Discord player unavailable, using fallback chime");
+                    media && media.playFallbackDing && media.playFallbackDing();
+                    return;
+                }
+                setTimeout(() => {
+                    if (media && !media.playedSince(retryAt) && media.playFallbackDing) {
+                        log("message sound: Discord player silent, using fallback chime");
+                        media.playFallbackDing();
+                    }
+                }, 450);
+            }, "message sound", 800);
         } catch (_) { }
     }
 
@@ -1628,9 +1677,8 @@
         if (ringtone) return;
         try { const st = myStatus(); if (st && st.status === "dnd") return; } catch (_) { }
         try {
-            const P = props("playSound", "createSound");
-            if (!P || !P.createSound) { warn("ringtone: Discord's sound player wasn't found"); return; }
-            const s = P.createSound("call_ringing", "call_ringing", 0.7);
+            const s = discordSound("call_ringing", 0.7);
+            if (!s) { warn("ringtone: Discord's sound player wasn't found"); return; }
             ringtone = s;
             const since = Date.now();
             if (s.loop) s.loop(); else if (s.play) s.play();

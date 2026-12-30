@@ -43,6 +43,29 @@ class TestDiagRedaction(unittest.TestCase):
         self.assertIs(redacted["nested"][0]["flag"], False)
         self.assertIsNone(redacted["nested"][0]["empty"])
 
+    def test_clear_logs_resets_buffers_and_preserves_status_and_privacy(self):
+        diag.remember_private("SecretName")
+        diag.set("bridge", diag.OK, "connected")
+        diag.error("bridge", "old error")
+        diag.log_external("[capture]", "old capture line")
+        notified = []
+        listener = lambda: notified.append(True)
+        diag.on_change(listener)
+        try:
+            diag.clear_logs()
+        finally:
+            diag.remove_listener(listener)
+
+        snap = diag.snapshot()
+        self.assertEqual(snap["errors"], [])
+        self.assertEqual(snap["log_count"], 1)
+        lines = diag.log_lines(10)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("--- Log cleared ---", lines[0])
+        self.assertTrue(notified)
+        self.assertEqual(diag.get("bridge")["detail"], "connected")
+        self.assertEqual(diag.redact_text("hello SecretName"), "hello <name>")
+
 
 class TestPrivacy(unittest.TestCase):
     def test_non_string_inputs_do_not_raise(self):
@@ -123,6 +146,47 @@ class TestMessages(unittest.TestCase):
             self.assertEqual(active[0]["kind"], "notice")
             self.assertEqual(active[0]["text"], "Update installed")
 
+    def test_message_popup_includes_navigation_metadata_and_privacy_anonymizes_it(self):
+        with tempfile.TemporaryDirectory() as td:
+            s = settings.Settings(td)
+            m = messages.Messages(s)
+            m.add(
+                {
+                    "id": "msg-42",
+                    "channel_id": "chan-7",
+                    "channel_label": "#general · Secret Server",
+                    "is_dm": False,
+                    "author": {"id": "user-9", "name": "Alice", "avatar": None},
+                    "text": "hey @you",
+                },
+                popup=True,
+            )
+            m.add(
+                {
+                    "id": "msg-43",
+                    "channel_id": "dm-8",
+                    "channel_label": "Bob",
+                    "is_dm": True,
+                    "author": {"id": "user-10", "name": "Bob", "avatar": "https://cdn.discordapp.com/a.png"},
+                    "text": "yo",
+                },
+                popup=True,
+            )
+            active = m.active_popups()
+            self.assertEqual(len(active), 2)
+            self.assertEqual(active[0]["channel_label"], "#general · Secret Server")
+            self.assertIs(active[0]["is_dm"], False)
+            self.assertIsNone(active[0]["user_id"])
+            self.assertEqual(active[1]["channel_label"], "Bob")
+            self.assertIs(active[1]["is_dm"], True)
+            self.assertEqual(active[1]["user_id"], "user-10")
+
+            anon = privacy.popups([dict(p) for p in active])
+            self.assertNotEqual(anon[0]["name"], "Alice")
+            self.assertNotEqual(anon[0]["channel_label"], "#general · Secret Server")
+            self.assertNotEqual(anon[1]["name"], "Bob")
+            self.assertNotEqual(anon[1]["channel_label"], "Bob")
+
 
 class TestScreenshots(unittest.TestCase):
     def test_rejects_symlinks_and_missing_files_safely(self):
@@ -199,18 +263,48 @@ class TestBridgeAndOverlayEngine(unittest.TestCase):
             mgr = OverlayManager(SimpleNamespace(), td, td, s, "http://127.0.0.1:65123/overlay", SimpleNamespace())
             mgr.perf = (True, "showing")
             mgr.call_active = lambda: True
-            mgr.notice_until = time.time() + 10
 
-            # When hide_perf is True, calls/notices hold MangoHud off.
+            # When hide_perf is True, calls hold MangoHud off.
             s.update(overlay_enabled=True, overlay_hide_perf=True)
             self.assertTrue(mgr.wants_hold())
 
-            # When hide_perf is False, neither calls nor message notices hide MangoHud;
-            # auto engine selects the Steam overlay layer so both show together.
+            # When hide_perf is False, calls do NOT hide MangoHud; auto engine selects
+            # the Steam layer while MangoHud is visible.
             s.update(overlay_enabled=True, overlay_hide_perf=False, overlay_engine="auto")
             self.assertFalse(mgr.wants_hold())
             mgr.hold = False
             self.assertEqual(mgr.active_engine(), "steam")
+
+            # Even if hold was set earlier, if MangoHud is still visible we don't fight
+            # for gamescope's external overlay slot.
+            mgr.hold = True
+            self.assertEqual(mgr.active_engine(), "steam")
+
+            # Message notices briefly borrow the screen even when hide_perf is False,
+            # so popups render in the user's chosen corner then restore MangoHud.
+            mgr.notice_until = time.time() + 10
+            self.assertTrue(mgr.wants_hold())
+
+    def test_show_notice_falls_back_to_steam_toast_when_mangohud_cannot_hide(self):
+        from discordio.overlay_mgr import OverlayManager
+        with tempfile.TemporaryDirectory() as td:
+            s = settings.Settings(td)
+            s.update(overlay_enabled=True, overlay_hide_perf=False, overlay_engine="auto")
+            log = SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None)
+            decky = SimpleNamespace(emit=lambda *a, **k: asyncio.sleep(0))
+            mgr = OverlayManager(decky, td, td, s, "http://127.0.0.1:65123/overlay", log)
+            # Simulate MangoHud staying visible despite _hide_perf failing.
+            orig_perf = system.perf_overlay_state
+            orig_hide = mgr._hide_perf
+            try:
+                system.perf_overlay_state = lambda _d=None: (True, "showing")
+                mgr._hide_perf = lambda: "failed"
+                ok = asyncio.run(mgr.show_notice(8))
+                self.assertFalse(ok)
+                self.assertEqual(mgr.notice_until, 0.0)
+            finally:
+                system.perf_overlay_state = orig_perf
+                mgr._hide_perf = orig_hide
 
     def test_capture_gst_token_regex(self):
         src = (ROOT / "defaults/capture.py").read_text()

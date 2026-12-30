@@ -13,11 +13,13 @@ import { Avatar } from "./VoiceChatViews";
 import { ChoiceSlider } from "./ChoiceSlider";
 import { isFavorite, toggleFavorite } from "../lib/favorites";
 import { DEFAULT_QUICK_REPLIES, setUiSetting, useUiSettings } from "../lib/settings";
-import { rightClickProps, useInteractive } from "../lib/pointer";
+import { clearMouseFocus, rightClickProps, useInteractive } from "../lib/pointer";
 import {
+  hasPendingConversation,
   openChannelConversation,
   openConversationWith,
   openSavedConversation,
+  setActiveConversation,
   takePendingConversation,
 } from "../lib/conversationNav";
 
@@ -29,6 +31,7 @@ type Conversation = {
   is_dm: boolean;
   avatar: string | null;
   unread: number;
+  userId?: string | null;
   mentions?: number;
   muted?: boolean; // muted in Discord
   popups_muted?: boolean; // muted for popups in Discordio
@@ -48,6 +51,7 @@ type Message = {
   edited?: boolean;
 };
 type History = { channel_id: string; label: string; messages: Message[]; error?: string; typing?: string[] };
+type FocusRequest = { messageId?: string | null; focusReply?: boolean; nonce: number };
 
 const small = { fontSize: "12px", lineHeight: "16px", wordBreak: "break-word" as const };
 const ago = (t: number) => {
@@ -58,26 +62,65 @@ const ago = (t: number) => {
 // DMs and mentions that came in: open one to read and reply.
 export function MessagesPanel() {
   const [convs, setConvs] = useState<Conversation[] | null>(null);
-  // Back from the full-screen viewer: the same conversation, same message.
-  const [restored] = useState(() => takeRestore());
-  const [open, setOpenRaw] = useState<Conversation | null>(() => {
+  // Back from the full-screen viewer, or jumped straight here from a notification.
+  const [initial] = useState(() => {
+    const pending = takePendingConversation();
+    if (pending) {
+      return {
+        conv: pending as Conversation,
+        focus:
+          pending.focusReply || pending.focusMessageId
+            ? { messageId: pending.focusMessageId, focusReply: !!pending.focusReply, nonce: pending.focusNonce ?? 1 }
+            : null,
+      };
+    }
     const back = restoredState<Conversation | null>("conversation");
-    if (back) return back;
-    if (restored) return restored.conv;
-    return takePendingConversation();
+    if (back) return { conv: back, focus: null as FocusRequest | null };
+    const restored = takeRestore();
+    if (restored) {
+      return {
+        conv: restored.conv as Conversation,
+        focus: restored.messageId ? { messageId: restored.messageId, focusReply: false, nonce: 1 } : null,
+      };
+    }
+    return { conv: null as Conversation | null, focus: null as FocusRequest | null };
   });
+  const [open, setOpenRaw] = useState<Conversation | null>(initial.conv);
+  const [focusReq, setFocusReq] = useState<FocusRequest | null>(initial.focus);
   const setOpen = (c: Conversation | null) => {
     remember("conversation", c);
     setOpenRaw(c);
   };
   useEffect(() => {
     remember("conversation", open);
-  }, []);
+    setActiveConversation(open ? { channel_id: open.channel_id, userId: open.userId ?? null } : null);
+  }, [open]);
+  useEffect(
+    () => () => {
+      if (!hasPendingConversation()) setActiveConversation(null);
+    },
+    []
+  );
   useEffect(
     () =>
       on("open-conversation", () => {
         const next = takePendingConversation();
-        if (next) setOpen(next);
+        if (next) {
+          setOpen(next);
+          setFocusReq(
+            next.focusReply || next.focusMessageId
+              ? { messageId: next.focusMessageId, focusReply: !!next.focusReply, nonce: next.focusNonce ?? Date.now() }
+              : null
+          );
+        }
+      }),
+    []
+  );
+  useEffect(
+    () =>
+      on("close-conversation", () => {
+        setFocusReq(null);
+        setOpen(null);
       }),
     []
   );
@@ -100,7 +143,20 @@ export function MessagesPanel() {
     };
   }, []);
 
-  if (open) return <ConversationView key={open.channel_id} conv={open} focusMessage={restored?.conv === open ? restored.messageId : undefined} onBack={() => { setOpen(null); load(); }} />;
+  if (open) {
+    return (
+      <ConversationView
+        key={open.channel_id}
+        conv={open}
+        focusRequest={focusReq}
+        onBack={() => {
+          setFocusReq(null);
+          setOpen(null);
+          load();
+        }}
+      />
+    );
+  }
 
   if (!convs) return <Hint>Loading...</Hint>;
   if (convs.length === 0) return <Hint>No new messages. DMs and mentions show up here and as popups over your game.</Hint>;
@@ -132,7 +188,10 @@ export function MessagesPanel() {
           >
           <ButtonItem
             layout="below"
-            onClick={() => setOpen(c)}
+            onClick={() => {
+              setFocusReq(null);
+              setOpen(c);
+            }}
           >
             <span style={{ display: "flex", gap: "8px", alignItems: "center", textAlign: "left", minWidth: 0 }}>
               <Avatar src={c.avatar} size={30} />
@@ -247,19 +306,24 @@ function QuickRepliesEditor() {
   );
 }
 
-function ConversationView({ conv, onBack, focusMessage }: { conv: Conversation; onBack: () => void; focusMessage?: string }) {
+function ConversationView({ conv, onBack, focusRequest }: { conv: Conversation; onBack: () => void; focusRequest?: FocusRequest | null }) {
   const ui = useUiSettings();
+  const inverted = ui.invertChat;
   const [history, setHistory] = useState<History | null>(null);
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [picking, setPicking] = useState<string | null>(null);
   const [shots, setShots] = useState(false);
   const [gifs, setGifs] = useState(false);
+  const [quickOpen, setQuickOpen] = useState(false);
   const [editQuick, setEditQuick] = useState(false);
   const [replyTo, setReplyTo] = useState<{ id: string; name: string; text: string } | null>(null);
   const [editing, setEditing] = useState<{ id: string; before: string } | null>(null);
+  const [flashMessageId, setFlashMessageId] = useState<string | null>(null);
   const top = useRef<HTMLDivElement>(null);
   const reply = useRef<HTMLDivElement>(null);
+  const gifBtnWrap = useRef<HTMLDivElement>(null);
+  const btnMouseDown = useRef(false);
 
   // Move the controller's focus as well as the view, so the next press
   // continues from there instead of snapping back.
@@ -272,22 +336,36 @@ function ConversationView({ conv, onBack, focusMessage }: { conv: Conversation; 
   const jumpToReply = () => focusIn(reply.current);
   const jumpToTop = () => focusIn(top.current);
 
-  // Opening a conversation brings it into view (or, back from the viewer,
-  // the message you were on).
-  const focused = useRef(false);
+  // Opening a conversation brings it into view (or, from a notification popup /
+  // controller shortcut, jumps straight to the message and reply box; or back
+  // from the viewer, lands on the message you were on).
+  const lastFocusedNonce = useRef<number | null>(null);
   useEffect(() => {
-    if (!focusMessage || focused.current || !history) return;
-    focused.current = true;
-    setTimeout(() => {
+    if (!focusRequest || !history || lastFocusedNonce.current === focusRequest.nonce) return;
+    lastFocusedNonce.current = focusRequest.nonce;
+    let clearFlash: ReturnType<typeof setTimeout> | undefined;
+    const t = setTimeout(() => {
       try {
-        const el = document.getElementById(`dio-msg-${focusMessage}`);
-        el?.scrollIntoView({ block: "center" });
-        (el?.closest("[tabindex]") as HTMLElement | null)?.focus();
+        if (focusRequest.focusReply) {
+          if (focusRequest.messageId) {
+            setFlashMessageId(focusRequest.messageId);
+            clearFlash = setTimeout(() => setFlashMessageId(null), 2600);
+          }
+          focusIn(reply.current);
+        } else if (focusRequest.messageId) {
+          const el = document.getElementById(`dio-msg-${focusRequest.messageId}`);
+          el?.scrollIntoView({ block: "center" });
+          (el?.closest("[tabindex]") as HTMLElement | null)?.focus();
+        }
       } catch (_) {}
-    }, 200);
-  }, [history]);
+    }, 180);
+    return () => {
+      clearTimeout(t);
+      if (clearFlash) clearTimeout(clearFlash);
+    };
+  }, [history, focusRequest?.nonce]);
   useEffect(() => {
-    if (focusMessage) return;
+    if (focusRequest) return;
     const t = setTimeout(() => {
       try {
         top.current?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -373,74 +451,19 @@ function ConversationView({ conv, onBack, focusMessage }: { conv: Conversation; 
     }
   };
 
-  return (
+  const recentMessages = (history?.messages ?? []).slice(-20);
+  const displayMessages = inverted ? [...recentMessages].reverse() : recentMessages;
+
+  const typingBlock = !!history?.typing?.length && (
+    <PanelSectionRow>
+      <div style={{ ...small, opacity: 0.7, fontStyle: "italic" }}>
+        {history.typing.join(", ")} {history.typing.length > 1 ? "are" : "is"} typing...
+      </div>
+    </PanelSectionRow>
+  );
+
+  const bannersBlock = (
     <>
-      <PanelSectionRow>
-        <div ref={top}>
-          <div style={{ padding: "6px 0" }}><Focusable style={{ display: "flex", gap: "8px" }}>
-            <DialogButton style={{ flex: 1, minWidth: 0, height: "auto", minHeight: 44, lineHeight: 1.25 }} onClick={onBack}>
-              ← Messages
-            </DialogButton>
-            {conv.is_dm && <ColorButton color="#23a55a" onClick={async () => {
-                const res: any = await call("call_channel", conv.channel_id);
-                toaster.toast({ title: "Discordio", body: res?.error ? `Couldn't call: ${res.error}` : `Calling ${history?.label || conv.label}` });
-                if (!res?.error) fire("collapse:Messages");
-              }}>
-              <FaPhone /> Call
-            </ColorButton>}
-          </Focusable></div>
-        </div>
-      </PanelSectionRow>
-      <PanelSectionRow>
-        <ButtonItem layout="below" onClick={jumpToReply}>
-          Jump to Reply ↓
-        </ButtonItem>
-      </PanelSectionRow>
-      <PanelSectionRow>
-        <div style={{ fontWeight: 700, fontSize: 14 }}>{history?.label || conv.label}</div>
-      </PanelSectionRow>
-      {!history && <Hint>Loading messages...</Hint>}
-      {history?.error && <Hint error>{history.error}</Hint>}
-      {(history?.messages ?? []).slice(-20).map((m) => (
-        <MessageRow
-          key={m.id}
-          conv={conv}
-          m={m}
-          channelId={conv.channel_id}
-          picking={picking === m.id}
-          onPick={() => setPicking(picking === m.id ? null : m.id)}
-          onReacted={() => {
-            setPicking(null);
-            load();
-          }}
-          onReply={() => {
-            setPicking(null);
-            setEditing(null);
-            setReplyTo({ id: m.id, name: m.author.name, text: m.text || (m.media?.length ? "(attachment)" : "") });
-            setTimeout(jumpToReply, 100);
-          }}
-          onEdit={() => {
-            setPicking(null);
-            setReplyTo(null);
-            setEditing({ id: m.id, before: text });
-            setText(m.text);
-            setTimeout(jumpToReply, 100);
-          }}
-          onDelete={async () => {
-            setPicking(null);
-            const res: any = await call("delete_message", conv.channel_id, m.id);
-            toaster.toast({ title: "Discordio", body: res?.error ? `Couldn't delete: ${res.error}` : "Message deleted" });
-            load();
-          }}
-        />
-      ))}
-      {!!history?.typing?.length && (
-        <PanelSectionRow>
-          <div style={{ ...small, opacity: 0.7, fontStyle: "italic" }}>
-            {history.typing.join(", ")} {history.typing.length > 1 ? "are" : "is"} typing...
-          </div>
-        </PanelSectionRow>
-      )}
       {editing && (
         <PanelSectionRow>
           <Focusable style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -463,42 +486,126 @@ function ConversationView({ conv, onBack, focusMessage }: { conv: Conversation; 
           </Focusable>
         </PanelSectionRow>
       )}
-      {!editing && (
-        <PanelSectionRow>
-          <div style={{ width: "100%" }}>
-            <div style={{ fontSize: 11, opacity: 0.65, marginBottom: 4 }}>Quick Replies (tap to send)</div>
-            <Focusable style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-              {ui.quickReplies.map((qr, idx) => (
-                <DialogButton
-                  key={`${idx}-${qr}`}
-                  disabled={sending}
-                  style={{ minWidth: 0, width: "auto", padding: "6px 10px", fontSize: 12, lineHeight: 1.2, height: "auto", minHeight: 32 }}
-                  onClick={() => sendQuick(qr)}
-                >
-                  {qr}
-                </DialogButton>
-              ))}
-              <DialogButton
-                style={{ minWidth: 0, width: "auto", padding: "6px 10px", fontSize: 12, lineHeight: 1.2, height: "auto", minHeight: 32, opacity: 0.85 }}
-                onClick={() => setEditQuick(!editQuick)}
-              >
-                {editQuick ? "Done" : "✎ Edit"}
-              </DialogButton>
-            </Focusable>
+    </>
+  );
+
+  const closeQuick = (via: "mouse" | "gamepad" = "gamepad", target?: EventTarget | null) => {
+    setQuickOpen(false);
+    setEditQuick(false);
+    if (via === "gamepad") {
+      setTimeout(() => focusIn(gifBtnWrap.current), 40);
+    } else {
+      clearMouseFocus(target);
+    }
+  };
+
+  const quickRepliesDrawer = !editing && quickOpen && (
+    <Focusable
+      onKeyDown={(e: any) => {
+        if (e?.key === "Escape") {
+          e?.preventDefault?.();
+          e?.stopPropagation?.();
+          closeQuick("gamepad");
+        }
+      }}
+      onCancelButton={(e: any) => {
+        try {
+          e?.preventDefault?.();
+          e?.stopPropagation?.();
+        } catch (_) {}
+        closeQuick("gamepad");
+      }}
+      onCancelActionDescription="Close Quick Replies"
+    >
+      <PanelSectionRow>
+        <div
+          style={{
+            width: "100%",
+            padding: "6px",
+            borderRadius: 8,
+            background: "rgba(0,0,0,0.22)",
+            boxSizing: "border-box",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 11, opacity: 0.65, marginBottom: 5 }}>
+            <span>Quick Replies (tap to send)</span>
+            <span>B / Esc: Close</span>
           </div>
-        </PanelSectionRow>
-      )}
-      {!editing && editQuick && <QuickRepliesEditor />}
+          <Focusable style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+            {ui.quickReplies.map((qr, idx) => (
+              <DialogButton
+                key={`${idx}-${qr}`}
+                disabled={sending}
+                style={{ minWidth: 0, width: "auto", padding: "4px 9px", fontSize: 12, lineHeight: 1.2, height: "auto", minHeight: 30 }}
+                onMouseDown={() => {
+                  btnMouseDown.current = true;
+                }}
+                onClick={(e: any) => {
+                  const fromMouse = btnMouseDown.current || (e?.detail ?? 0) > 0;
+                  btnMouseDown.current = false;
+                  closeQuick(fromMouse ? "mouse" : "gamepad", e?.currentTarget);
+                  sendQuick(qr);
+                }}
+              >
+                {qr}
+              </DialogButton>
+            ))}
+            <DialogButton
+              style={{ minWidth: 0, width: "auto", padding: "4px 9px", fontSize: 12, lineHeight: 1.2, height: "auto", minHeight: 30, opacity: 0.85 }}
+              onClick={() => setEditQuick(!editQuick)}
+            >
+              {editQuick ? "Done" : "✎ Edit"}
+            </DialogButton>
+            <DialogButton
+              style={{ minWidth: 0, width: "auto", padding: "4px 9px", fontSize: 12, lineHeight: 1.2, height: "auto", minHeight: 30, opacity: 0.85 }}
+              onMouseDown={() => {
+                btnMouseDown.current = true;
+              }}
+              onClick={(e: any) => {
+                const fromMouse = btnMouseDown.current || (e?.detail ?? 0) > 0;
+                btnMouseDown.current = false;
+                closeQuick(fromMouse ? "mouse" : "gamepad", e?.currentTarget);
+              }}
+            >
+              Close
+            </DialogButton>
+          </Focusable>
+        </div>
+      </PanelSectionRow>
+      {editQuick && <QuickRepliesEditor />}
+    </Focusable>
+  );
+
+  const shotGridBlock = shots && (
+    <ShotGrid
+      selected={null}
+      onClose={(via) => {
+        setShots(false);
+        if (via === "gamepad") setTimeout(() => focusIn(gifBtnWrap.current), 40);
+        else clearMouseFocus();
+      }}
+      onPick={async (sh: Shot) => {
+        setShots(false);
+        toaster.toast({ title: "Discordio", body: "Sending screenshot, one moment..." });
+        const res: any = await call("post_screenshot_file", sh.id, conv.channel_id, null);
+        toaster.toast({ title: "Discordio", body: res?.error ? `Not sent: ${res.error}` : "Screenshot sent" });
+        if (!res?.error) load();
+      }}
+    />
+  );
+
+  const replyControlsBlock = (
+    <>
       <PanelSectionRow>
         {/* Selecting the field with A opens Steam's on-screen keyboard. */}
         <div ref={reply}>
-        <TextField
-          label="Reply"
-          value={text}
-          disabled={sending}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e: any) => e.key === "Enter" && send()}
-        />
+          <TextField
+            label="Reply"
+            value={text}
+            disabled={sending}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e: any) => e.key === "Enter" && send()}
+          />
         </div>
       </PanelSectionRow>
       <PanelSectionRow>
@@ -507,20 +614,95 @@ function ConversationView({ conv, onBack, focusMessage }: { conv: Conversation; 
         </ButtonItem>
       </PanelSectionRow>
       <PanelSectionRow>
-        <div style={{ padding: "6px 0" }}><Focusable style={{ display: "flex", gap: "8px" }}>
-          <DialogButton style={{ flex: 1, minWidth: 0, height: "auto", minHeight: 44, lineHeight: 1.25 }} onClick={() => { setGifs(!gifs); setShots(false); }}>
-            {gifs ? "Close GIFs" : "GIF"}
+        <div ref={gifBtnWrap} style={{ padding: "2px 0" }}><Focusable style={{ display: "flex", gap: "6px" }}>
+          {!editing && (
+            <DialogButton
+              style={{
+                flex: 1, minWidth: 0, height: "auto", minHeight: 36, padding: "4px 6px", lineHeight: 1.2, fontSize: 12.5,
+                background: quickOpen ? "rgba(88,101,242,0.35)" : undefined,
+                border: quickOpen ? "1px solid #5865f2" : undefined,
+              }}
+              onMouseDown={() => {
+                btnMouseDown.current = true;
+              }}
+              onClick={(e: any) => {
+                const fromMouse = btnMouseDown.current || (e?.detail ?? 0) > 0;
+                btnMouseDown.current = false;
+                const next = !quickOpen;
+                setQuickOpen(next);
+                if (!next) setEditQuick(false);
+                setGifs(false);
+                setShots(false);
+                if (fromMouse) clearMouseFocus(e?.currentTarget);
+              }}
+            >
+              ⚡ Quick
+            </DialogButton>
+          )}
+          <DialogButton
+            style={{
+              flex: 1, minWidth: 0, height: "auto", minHeight: 36, padding: "4px 6px", lineHeight: 1.2, fontSize: 12.5,
+              background: gifs ? "rgba(88,101,242,0.35)" : undefined,
+              border: gifs ? "1px solid #5865f2" : undefined,
+            }}
+            onMouseDown={() => {
+              btnMouseDown.current = true;
+            }}
+            onClick={(e: any) => {
+              const fromMouse = btnMouseDown.current || (e?.detail ?? 0) > 0;
+              btnMouseDown.current = false;
+              const next = !gifs;
+              setGifs(next);
+              setShots(false);
+              setQuickOpen(false);
+              setEditQuick(false);
+              if (fromMouse) clearMouseFocus(e?.currentTarget);
+            }}
+          >
+            GIF
           </DialogButton>
-          <DialogButton style={{ flex: 2, minWidth: 0, height: "auto", minHeight: 44, lineHeight: 1.25 }} onClick={() => { setShots(!shots); setGifs(false); }}>
-            {shots ? "Cancel Screenshot" : "📷 Screenshot"}
+          <DialogButton
+            style={{
+              flex: 1, minWidth: 0, height: "auto", minHeight: 36, padding: "4px 6px", lineHeight: 1.2, fontSize: 12.5,
+              background: shots ? "rgba(88,101,242,0.35)" : undefined,
+              border: shots ? "1px solid #5865f2" : undefined,
+            }}
+            onMouseDown={() => {
+              btnMouseDown.current = true;
+            }}
+            onClick={(e: any) => {
+              const fromMouse = btnMouseDown.current || (e?.detail ?? 0) > 0;
+              btnMouseDown.current = false;
+              const next = !shots;
+              setShots(next);
+              setGifs(false);
+              setQuickOpen(false);
+              setEditQuick(false);
+              if (fromMouse) clearMouseFocus(e?.currentTarget);
+            }}
+          >
+            📷 Shot
           </DialogButton>
         </Focusable></div>
       </PanelSectionRow>
+      {quickRepliesDrawer}
       {gifs && (
         <GifPicker
-          onClose={() => setGifs(false)}
-          onPick={async (g) => {
+          onClose={(via) => {
             setGifs(false);
+            if (via === "gamepad") {
+              setTimeout(() => focusIn(gifBtnWrap.current), 40);
+            } else {
+              clearMouseFocus();
+            }
+          }}
+          onPick={async (g, via) => {
+            setGifs(false);
+            if (via === "gamepad") {
+              setTimeout(() => focusIn(reply.current), 40);
+            } else {
+              clearMouseFocus();
+            }
             const res: any = await call("send_message", conv.channel_id, g.url, replyTo?.id ?? null);
             toaster.toast({ title: "Discordio", body: res?.error ? `Not sent: ${res.error}` : "GIF sent" });
             if (!res?.error) {
@@ -530,27 +712,148 @@ function ConversationView({ conv, onBack, focusMessage }: { conv: Conversation; 
           }}
         />
       )}
-      <PanelSectionRow>
-        <div style={{ padding: "6px 0" }}><Focusable style={{ display: "flex", gap: "8px" }}>
-          <DialogButton style={{ flex: 1, minWidth: 0, height: "auto", minHeight: 44, lineHeight: 1.25 }} onClick={jumpToTop}>
-            ↑ Back to Top
-          </DialogButton>
-          <DialogButton style={{ flex: 1, minWidth: 0, height: "auto", minHeight: 44, lineHeight: 1.25 }} onClick={() => fire("collapse:Messages")}>
-            Collapse Messages
-          </DialogButton>
-        </Focusable></div>
-      </PanelSectionRow>
-      {shots && (
-        <ShotGrid
-          selected={null}
-          onPick={async (sh: Shot) => {
-            setShots(false);
-            toaster.toast({ title: "Discordio", body: "Sending screenshot, one moment..." });
-            const res: any = await call("post_screenshot_file", sh.id, conv.channel_id, null);
-            toaster.toast({ title: "Discordio", body: res?.error ? `Not sent: ${res.error}` : "Screenshot sent" });
-            if (!res?.error) load();
+      {shotGridBlock}
+    </>
+  );
+
+  const messagesBlock = (
+    <>
+      {!history && <Hint>Loading messages...</Hint>}
+      {history?.error && <Hint error>{history.error}</Hint>}
+      {displayMessages.map((m) => (
+        <MessageRow
+          key={m.id}
+          conv={conv}
+          m={m}
+          channelId={conv.channel_id}
+          picking={picking === m.id}
+          flashed={flashMessageId === m.id}
+          onPick={() => setPicking(picking === m.id ? null : m.id)}
+          onReacted={() => {
+            setPicking(null);
+            load();
+          }}
+          onReply={() => {
+            setPicking(null);
+            setEditing(null);
+            setReplyTo({ id: m.id, name: m.author.name, text: m.text || (m.media?.length ? "(attachment)" : "") });
+            setTimeout(jumpToReply, 100);
+          }}
+          onEdit={() => {
+            setPicking(null);
+            setReplyTo(null);
+            setQuickOpen(false);
+            setEditQuick(false);
+            setEditing({ id: m.id, before: text });
+            setText(m.text);
+            setTimeout(jumpToReply, 100);
+          }}
+          onDelete={async () => {
+            setPicking(null);
+            const res: any = await call("delete_message", conv.channel_id, m.id);
+            toaster.toast({ title: "Discordio", body: res?.error ? `Couldn't delete: ${res.error}` : "Message deleted" });
+            load();
           }}
         />
+      ))}
+    </>
+  );
+
+  const footerNavBlock = (
+    <PanelSectionRow>
+      <div style={{ padding: "2px 0" }}><Focusable style={{ display: "flex", gap: "6px" }}>
+        <DialogButton style={{ flex: 1, minWidth: 0, height: "auto", minHeight: 36, padding: "4px 6px", lineHeight: 1.2, fontSize: 12.5 }} onClick={jumpToTop}>
+          ↑ Back to Top
+        </DialogButton>
+        <DialogButton style={{ flex: 1, minWidth: 0, height: "auto", minHeight: 36, padding: "4px 6px", lineHeight: 1.2, fontSize: 12.5 }} onClick={() => fire("collapse:Messages")}>
+          Collapse
+        </DialogButton>
+      </Focusable></div>
+    </PanelSectionRow>
+  );
+
+  return (
+    <>
+      <PanelSectionRow>
+        <div ref={top}>
+          <div style={{ padding: "2px 0" }}><Focusable style={{ display: "flex", gap: "6px" }}>
+            <DialogButton style={{ flex: 1, minWidth: 0, height: "auto", minHeight: 36, padding: "4px 8px", lineHeight: 1.2, fontSize: 13 }} onClick={onBack}>
+              ← Messages
+            </DialogButton>
+            {conv.is_dm && <ColorButton color="#23a55a" style={{ minHeight: 36, padding: "4px 8px", fontSize: 13 }} onClick={async () => {
+                const res: any = await call("call_channel", conv.channel_id);
+                toaster.toast({ title: "Discordio", body: res?.error ? `Couldn't call: ${res.error}` : `Calling ${history?.label || conv.label}` });
+                if (!res?.error) fire("collapse:Messages");
+              }}>
+              <FaPhone /> Call
+            </ColorButton>}
+            <DialogButton
+              onOKActionDescription={inverted ? "Newest at Bottom" : "Newest on Top"}
+              style={{
+                flex: "none",
+                minWidth: 0,
+                width: 38,
+                padding: "0 6px",
+                height: "auto",
+                minHeight: 36,
+                lineHeight: 1.2,
+                fontSize: 15,
+                background: inverted ? "rgba(88,101,242,0.35)" : undefined,
+                border: inverted ? "1px solid #5865f2" : undefined,
+              }}
+              onMouseDown={() => {
+                btnMouseDown.current = true;
+              }}
+              onClick={(e: any) => {
+                const fromMouse = btnMouseDown.current || (e?.detail ?? 0) > 0;
+                btnMouseDown.current = false;
+                const next = !inverted;
+                setUiSetting("invertChat", next);
+                toaster.toast({
+                  title: "Discordio",
+                  body: next ? "Chat flipped: newest messages & reply on top" : "Chat order: standard (newest at bottom)",
+                });
+                if (fromMouse) clearMouseFocus(e?.currentTarget);
+              }}
+            >
+              <span title={inverted ? "Newest messages on top (click for standard order)" : "Standard order (click to flip newest to top)"}>
+                ⇅
+              </span>
+            </DialogButton>
+          </Focusable></div>
+        </div>
+      </PanelSectionRow>
+      {!inverted && (
+        <PanelSectionRow>
+          <DialogButton style={{ width: "100%", minHeight: 32, height: "auto", padding: "4px 10px", fontSize: 12, lineHeight: 1.2 }} onClick={jumpToReply}>
+            Jump to Reply ↓
+          </DialogButton>
+        </PanelSectionRow>
+      )}
+      <PanelSectionRow>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <div style={{ fontWeight: 700, fontSize: 13.5, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {history?.label || conv.label}
+          </div>
+          {inverted && <span style={{ fontSize: 10, opacity: 0.65, flexShrink: 0 }}>Newest on top</span>}
+        </div>
+      </PanelSectionRow>
+      {inverted ? (
+        <>
+          {bannersBlock}
+          {replyControlsBlock}
+          {typingBlock}
+          {messagesBlock}
+          {footerNavBlock}
+        </>
+      ) : (
+        <>
+          {messagesBlock}
+          {typingBlock}
+          {bannersBlock}
+          {replyControlsBlock}
+          {footerNavBlock}
+        </>
       )}
     </>
   );
@@ -569,8 +872,9 @@ type MessageSettings = {
   muted_guilds?: Record<string, string>; muted_channels?: Record<string, string>;
 };
 
-// Settings for message popups (shown by the in-game overlay).
+// Settings for message popups (shown by the in-game overlay) and chat layout.
 export function MessageSettingsPanel() {
+  const ui = useUiSettings();
   const [s, setS] = useState<MessageSettings | null>(null);
   const [editQuick, setEditQuick] = useState(false);
   useEffect(() => {
@@ -584,49 +888,60 @@ export function MessageSettingsPanel() {
     ...Object.entries(s?.muted_guilds || {}).map(([id, name]) => ({ kind: "guild" as const, id, name })),
     ...Object.entries(s?.muted_channels || {}).map(([id, name]) => ({ kind: "channel" as const, id, name })),
   ];
-  if (!s) return null;
   return (
     <>
       <PanelSectionRow>
         <ToggleField
-          label="Message popups"
-          description="DMs and mentions pop up over your game (needs the in-game overlay on)"
-          checked={s.popups}
-          onChange={(v) => update(v)}
+          label="Flip chat order (newest on top)"
+          description="Put the newest messages, Reply box, GIFs, and quick replies at the top so scrolling down reads older messages"
+          checked={ui.invertChat}
+          onChange={(v) => setUiSetting("invertChat", v)}
         />
       </PanelSectionRow>
-      {s.popups && (
+      {s && (
         <>
           <PanelSectionRow>
-            <ChoiceSlider label="Popup position" choices={POSITIONS} value={s.position} onChange={(v) => update(undefined, v)} />
+            <ToggleField
+              label="Message popups"
+              description="DMs and mentions pop up over your game (needs the in-game overlay on)"
+              checked={s.popups}
+              onChange={(v) => update(v)}
+            />
           </PanelSectionRow>
-          <PanelSectionRow>
-            <ChoiceSlider label="Show popups for" choices={DURATIONS} value={s.duration} onChange={(v) => update(undefined, undefined, v)} />
-          </PanelSectionRow>
-          <PanelSectionRow>
-            <ToggleField label="Direct Messages" description="Pop up when someone DMs you" checked={s.dms !== false}
-              onChange={(v) => update(undefined, undefined, undefined, { dms: v })} />
-          </PanelSectionRow>
-          <PanelSectionRow>
-            <ToggleField label="Server Mentions" description="Pop up when someone @mentions you in a server" checked={s.mentions !== false}
-              onChange={(v) => update(undefined, undefined, undefined, { mentions: v })} />
-          </PanelSectionRow>
-          <PanelSectionRow>
-            <ToggleField label="Follow Discord's Mutes" description="No popups from servers and channels you muted in Discord" checked={s.follow_discord !== false}
-              onChange={(v) => update(undefined, undefined, undefined, { follow: v })} />
-          </PanelSectionRow>
-          {muted.length > 0 && (
+          {s.popups && (
             <>
               <PanelSectionRow>
-                <div style={{ ...small, opacity: 0.7 }}>Muted in Discordio (press Options on a server, channel or conversation to mute it):</div>
+                <ChoiceSlider label="Popup position" choices={POSITIONS} value={s.position} onChange={(v) => update(undefined, v)} />
               </PanelSectionRow>
-              {muted.map((x) => (
-                <PanelSectionRow key={x.kind + x.id}>
-                  <ButtonItem layout="inline" label={`🔕 ${x.name}`} onClick={() => unmute(x.kind, x.id)}>
-                    Unmute
-                  </ButtonItem>
-                </PanelSectionRow>
-              ))}
+              <PanelSectionRow>
+                <ChoiceSlider label="Show popups for" choices={DURATIONS} value={s.duration} onChange={(v) => update(undefined, undefined, v)} />
+              </PanelSectionRow>
+              <PanelSectionRow>
+                <ToggleField label="Direct Messages" description="Pop up when someone DMs you" checked={s.dms !== false}
+                  onChange={(v) => update(undefined, undefined, undefined, { dms: v })} />
+              </PanelSectionRow>
+              <PanelSectionRow>
+                <ToggleField label="Server Mentions" description="Pop up when someone @mentions you in a server" checked={s.mentions !== false}
+                  onChange={(v) => update(undefined, undefined, undefined, { mentions: v })} />
+              </PanelSectionRow>
+              <PanelSectionRow>
+                <ToggleField label="Follow Discord's Mutes" description="No popups from servers and channels you muted in Discord" checked={s.follow_discord !== false}
+                  onChange={(v) => update(undefined, undefined, undefined, { follow: v })} />
+              </PanelSectionRow>
+              {muted.length > 0 && (
+                <>
+                  <PanelSectionRow>
+                    <div style={{ ...small, opacity: 0.7 }}>Muted in Discordio (press Options on a server, channel or conversation to mute it):</div>
+                  </PanelSectionRow>
+                  {muted.map((x) => (
+                    <PanelSectionRow key={x.kind + x.id}>
+                      <ButtonItem layout="inline" label={`🔕 ${x.name}`} onClick={() => unmute(x.kind, x.id)}>
+                        Unmute
+                      </ButtonItem>
+                    </PanelSectionRow>
+                  ))}
+                </>
+              )}
             </>
           )}
         </>
@@ -649,12 +964,12 @@ const Hint = ({ children, error }: { children: any; error?: boolean }) => (
 
 // Pictures, GIFs, videos and stickers, like in Discord.
 function MediaView({ m }: { m: Media }) {
-  const box = { display: "block", maxWidth: "100%", maxHeight: 170, borderRadius: 6, marginTop: 4 } as const;
+  const box = { display: "block", maxWidth: "100%", maxHeight: 150, borderRadius: 6, marginTop: 3 } as const;
   const video = useRef<HTMLVideoElement>(null);
   const [playing, setPlaying] = useState(false);
   if (m.kind === "file" || !m.url) return <div style={{ opacity: 0.7, marginTop: 2 }}>📎 {m.name || "file"}</div>;
   if (m.kind === "image" || m.kind === "gif" || m.kind === "sticker") {
-    return <img src={m.url} loading="lazy" style={{ ...box, maxHeight: m.kind === "sticker" ? 96 : 170 }} />;
+    return <img src={m.url} loading="lazy" style={{ ...box, maxHeight: m.kind === "sticker" ? 84 : 150 }} />;
   }
   if (m.kind === "gifv") {
     return <video src={m.url} poster={m.poster} autoPlay loop muted playsInline style={box} />;
@@ -701,6 +1016,7 @@ function MessageRow({
   m,
   channelId,
   picking,
+  flashed,
   onPick,
   onReacted,
   onReply,
@@ -715,6 +1031,7 @@ function MessageRow({
   m: Message;
   channelId: string;
   picking: boolean;
+  flashed?: boolean;
   onPick: () => void;
   onReacted: () => void;
 }) {
@@ -746,10 +1063,15 @@ function MessageRow({
             ref={ref}
             id={`dio-msg-${m.id}`}
             style={{
-              display: "flex", gap: 8, alignItems: "flex-start", ...small,
-              padding: "4px 6px", margin: "0 -6px", borderRadius: 6, cursor: "pointer",
-              background: highlighted ? "rgba(255,255,255,0.12)" : "transparent",
-              outline: highlighted ? "2px solid rgba(255,255,255,0.7)" : "2px solid transparent",
+              display: "flex", gap: 6, alignItems: "flex-start", ...small,
+              padding: "3px 6px", margin: "0 -6px", borderRadius: 6, cursor: "pointer",
+              background: highlighted ? "rgba(255,255,255,0.12)" : flashed ? "rgba(88,101,242,0.28)" : "transparent",
+              outline: highlighted
+                ? "2px solid rgba(255,255,255,0.7)"
+                : flashed
+                ? "2px solid rgba(88,101,242,0.9)"
+                : "2px solid transparent",
+              transition: "background .25s, outline-color .25s",
               scrollMarginBlock: "40px",
             }}
           >

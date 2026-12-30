@@ -136,7 +136,7 @@ export function OverlayPanel() {
         <PanelSectionRow>
           <ToggleField
             label="Hide Performance Overlay in Calls"
-            description="Turn OFF to keep Steam's FPS / performance overlay visible alongside Discordio (uses Steam's overlay layer for both calls and message popups)."
+            description="Turn OFF to keep Steam's FPS / performance overlay visible during calls. Message popups still pause it briefly so they show in your chosen corner, then put it right back."
             checked={s.hide_perf !== false}
             onChange={async (v) => setS(await call<[boolean], OverlaySettings>("set_overlay_hide_perf", v))}
           />

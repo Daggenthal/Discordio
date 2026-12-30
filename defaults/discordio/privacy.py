@@ -192,6 +192,8 @@ def popups(lst):
             ctx = p.get("context")
             if isinstance(ctx, str) and ctx:
                 p["context"] = channel_label(ctx, False) if ctx.startswith("#") else server(ctx)
+            if isinstance(p.get("channel_label"), str) and p["channel_label"]:
+                p["channel_label"] = channel_label(p["channel_label"], p.get("is_dm"))
     return lst
 
 

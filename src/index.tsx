@@ -7,7 +7,6 @@ import {
   sleep,
   Focusable,
   ButtonItem,
-  ToggleField,
 } from "@decky/ui";
 import { FaDiscord } from "react-icons/fa";
 
@@ -18,17 +17,15 @@ import { useDeckcordState, waitLoaded, waitLoggedIn } from "./hooks/useDeckcordS
 import { MuteButton } from "./components/buttons/MuteButton";
 import { DeafenButton } from "./components/buttons/DeafenButton";
 import { DisconnectButton } from "./components/buttons/DisconnectButton";
-import { PushToTalkButton, CallShortcutsPanel, ExtraShortcutsPanel, cleanupPtt, startMicShortcut } from "./components/buttons/PushToTalk";
-import { syncPttMode } from "./lib/shortcuts";
+import { cleanupPtt, startMicShortcut } from "./components/buttons/PushToTalk";
+import { messageHint, syncPttMode } from "./lib/shortcuts";
+import { openNotificationConversation, setLastMessageTarget } from "./lib/conversationNav";
 import { VoiceChannelView } from "./components/VoiceChatViews";
 import { ServersPanel, FriendsPanel, FavoritesPanel } from "./components/BrowsePanels";
-import { UpdatePanel } from "./components/UpdatePanel";
-import { OverlayPanel } from "./components/OverlayPanel";
-import { MessagesPanel, MessageSettingsPanel } from "./components/MessagesPanel";
+import { MessagesPanel } from "./components/MessagesPanel";
 import { SafeSection } from "./components/SafeSection";
 import { getUiSettings, setUiSetting, useUiSettings } from "./lib/settings";
 import { startMicBridge } from "./lib/mic";
-import { AudioDevicesPanel } from "./components/AudioDevicesPanel";
 import { WelcomeBanner } from "./components/WelcomeBanner";
 import { Badges } from "./components/Badges";
 import { PlainButton, SectionHeader } from "./components/SectionHeader";
@@ -37,13 +34,10 @@ import { ProfilePanel } from "./components/ProfileView";
 import { openProfile, useProfileTarget } from "./lib/profile";
 import { startWatchNotices } from "./lib/watch";
 import { STATUSES } from "./components/StatusPanel";
-import { MicProcessingPanel } from "./components/MicProcessingPanel";
-import { AudioCheckPanel } from "./components/AudioCheckPanel";
-import { StreamQualityPanel } from "./components/GoLivePanel";
-import { AccountPanel } from "./components/AccountPanel";
 import { UpdateBanner } from "./components/UpdatePanel";
 import { FriendsCount } from "./components/FriendsCount";
 import { StatusPanel } from "./components/StatusPanel";
+import { SettingsPanel } from "./components/SettingsPanel";
 import { startLoginHandoff } from "./lib/loginHandoff";
 import { reopenAfterUpdate } from "./lib/reopen";
 import { IncomingCallBanner, startCallNotifications } from "./components/IncomingCall";
@@ -150,7 +144,6 @@ const Collapsible = ({
           section's own button. */}
       {open && bottomCollapse && (
         <PanelSectionRow>
-          <div style={{ height: 8 }} />
           <ButtonItem
             layout="below"
             onClick={() => {
@@ -204,8 +197,8 @@ const ProfileLine = ({ state }: { state: any }) => {
       <span style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
         <span style={{ ...ellipsis, fontWeight: 600 }}>{state?.me?.username}</span>
         {(custom || emoji || st) && (
-          <span style={{ fontSize: 12, opacity: 0.75, marginTop: 4, whiteSpace: "normal", overflowWrap: "anywhere", lineHeight: 1.35 }}>
-            {emoji?.url && <img src={emoji.url} style={{ width: 16, height: 16, verticalAlign: "-3px", marginRight: 4 }} />}
+          <span style={{ fontSize: 12, opacity: 0.75, marginTop: 2, whiteSpace: "normal", overflowWrap: "anywhere", lineHeight: 1.3 }}>
+            {emoji?.url && <img src={emoji.url} style={{ width: 15, height: 15, verticalAlign: "-3px", marginRight: 4 }} />}
             {emoji?.text && <span style={{ marginRight: 4 }}>{emoji.text}</span>}
             {custom || (emoji ? "" : st?.label)}
           </span>
@@ -224,7 +217,7 @@ const SelectableProfile = ({ state }: { state: any }) => {
       {...props}
       onOKActionDescription="View Profile"
       style={{
-        width: "100%", borderRadius: 10, padding: "6px 8px", margin: "0 -8px", boxSizing: "content-box",
+        width: "100%", borderRadius: 10, padding: "4px 8px", margin: "0 -8px", boxSizing: "content-box",
         cursor: "pointer", userSelect: "none",
         background: highlighted ? "rgba(255,255,255,0.12)" : "transparent",
         boxShadow: highlighted ? "0 0 0 2px #fff, 0 0 12px rgba(255,255,255,0.45)" : "none",
@@ -251,86 +244,34 @@ const BackToTop = ({ gap = 0 }: { gap?: number }) => (
   </PanelSectionRow>
 );
 
-const SettingsPanel = () => {
-  const ui = useUiSettings();
-  const [showUpdates, setShowUpdates] = useState(false);
-  return (
-    <Collapsible title="Settings" defaultOpen={false}>
-      <PanelSectionRow>
-        <ToggleField
-          label="Auto-open Servers"
-          description="Show the server list expanded when you first open Discordio"
-          checked={ui.autoOpenServers}
-          onChange={(v) => {
-            setUiSetting("autoOpenServers", v);
-            setSectionState("Servers", v);
-            fire(v ? "expand:Servers" : "collapse:Servers");
-          }}
-        />
-      </PanelSectionRow>
-      <PanelSectionRow>
-        <ToggleField
-          label="Auto-open Friends"
-          description="Show the friends list expanded when you first open Discordio"
-          checked={ui.autoOpenFriends}
-          onChange={(v) => {
-            setUiSetting("autoOpenFriends", v);
-            setSectionState("Friends", v);
-            fire(v ? "expand:Friends" : "collapse:Friends");
-          }}
-        />
-      </PanelSectionRow>
-      <PanelSectionRow>
-        <ToggleField
-          label="Streamer Mode"
-          description="Randomizes your friends' names, server names, and voice channel names as well, to keep information hidden if streaming"
-          checked={ui.hideUsernames}
-          onChange={(v) => {
-            setUiSetting("hideUsernames", v);
-            call("set_hide_names", v).catch(() => {});
-          }}
-        />
-      </PanelSectionRow>
-      <PanelSectionRow>
-        <ToggleField
-          label="Auto Streamer Mode on Go Live"
-          description="Automatically turns Streamer Mode on when you start Go Live, and restores it when your stream ends"
-          checked={ui.autoStreamerMode}
-          onChange={(v) => setUiSetting("autoStreamerMode", v)}
-        />
-      </PanelSectionRow>
-      <PanelSectionRow>
-        <ToggleField
-          label="Show Badges"
-          description="Your Discord badges under your name"
-          checked={ui.showBadges}
-          onChange={(v) => setUiSetting("showBadges", v)}
-        />
-      </PanelSectionRow>
-      <PanelSectionRow>
-        <div style={{ fontWeight: 700, fontSize: "13px", marginTop: "6px" }}>In-game overlay</div>
-      </PanelSectionRow>
-      <SafeSection name="Overlay"><OverlayPanel /></SafeSection>
-      <SafeSection name="Message popups"><MessageSettingsPanel /></SafeSection>
-      <PanelSectionRow>
-        <div style={{ fontWeight: 700, fontSize: "13px", marginTop: "6px" }}>Stream quality</div>
-      </PanelSectionRow>
-      <SafeSection name="Stream quality"><StreamQualityPanel /></SafeSection>
-      <PanelSectionRow>
-        <div style={{ fontWeight: 700, fontSize: "13px", marginTop: "6px" }}>Updates</div>
-      </PanelSectionRow>
-      <PanelSectionRow>
-        <ButtonItem layout="below" onClick={() => setShowUpdates(!showUpdates)}>
-          {showUpdates ? "Hide Updates" : "Show Updates"}
-        </ButtonItem>
-      </PanelSectionRow>
-      {showUpdates && <SafeSection name="Updates"><UpdatePanel /></SafeSection>}
-      <SafeSection name="Account"><AccountPanel /></SafeSection>
-      {/* Spaced away from Logout so it isn't pressed by accident. */}
-      <BackToTop gap={18} />
-    </Collapsible>
-  );
-};
+const DIO_LAYOUT_CSS = `
+.dio-root [class*="PanelSection_"] {
+  padding-top: 2px !important;
+  padding-bottom: 4px !important;
+  margin-bottom: 2px !important;
+}
+.dio-root [class*="PanelSectionTitle_"] {
+  padding-top: 4px !important;
+  padding-bottom: 2px !important;
+  margin-bottom: 2px !important;
+  min-height: 0 !important;
+}
+.dio-root [class*="PanelSectionRow_"] {
+  padding-top: 2px !important;
+  padding-bottom: 2px !important;
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
+}
+.dio-root [class*="Field_"] {
+  padding-top: 5px !important;
+  padding-bottom: 5px !important;
+  min-height: 36px !important;
+}
+.dio-root [class*="FieldDescription_"] {
+  margin-top: 2px !important;
+  line-height: 1.3 !important;
+}
+`;
 
 const Content = () => {
   const state = useDeckcordState();
@@ -368,7 +309,8 @@ const Content = () => {
   const target = useProfileTarget();
   const profile = target?.where === "me" ? target : null;
   return (
-    <>
+    <div className="dio-root">
+      <style id="discordio-layout-style">{DIO_LAYOUT_CSS}</style>
       {profile && <SafeSection name="Profile"><ProfilePanel userId={profile.userId} /></SafeSection>}
       {!profile && <div>
       <div ref={topRef} />
@@ -378,7 +320,7 @@ const Content = () => {
       {ready && <SafeSection name="Human check"><CaptchaBanner /></SafeSection>}
       <PanelSection>
         {/* Logged in, Open Discord lives in Settings; mute / deafen in
-            Audio Settings and the Call section. */}
+            Settings -> Audio & Voice and the Call section. */}
         {!ready && (
           <PanelSectionRow>
             <OpenDiscordButton />
@@ -403,7 +345,7 @@ const Content = () => {
           {state?.vc && Object.keys(state.vc).length > 0 && (
             <PanelSection title="Call">
               <PanelSectionRow>
-                <Focusable style={{ display: "flex", justifyContent: "center", gap: "4px", margin: "2px 0 6px" }}>
+                <Focusable style={{ display: "flex", justifyContent: "center", gap: "8px", margin: "2px 0 4px" }}>
                   <MuteButton />
                   <DeafenButton />
                   <DisconnectButton />
@@ -413,20 +355,6 @@ const Content = () => {
             </PanelSection>
           )}
           <SafeSection name="Favorites"><FavoritesPanel /></SafeSection>
-          <Collapsible title="Audio Settings" defaultOpen={false}>
-            <PanelSectionRow>
-              <Focusable style={{ display: "flex", justifyContent: "center", gap: "4px", margin: "2px 0 6px" }}>
-                <MuteButton />
-                <DeafenButton />
-              </Focusable>
-            </PanelSectionRow>
-            <SafeSection name="Audio devices"><AudioDevicesPanel /></SafeSection>
-            <SafeSection name="Voice processing"><MicProcessingPanel /></SafeSection>
-            <SafeSection name="Audio check"><AudioCheckPanel /></SafeSection>
-            <SafeSection name="Mic button"><PushToTalkButton /></SafeSection>
-            <SafeSection name="Call shortcuts"><CallShortcutsPanel /></SafeSection>
-            <SafeSection name="Extra shortcuts"><ExtraShortcutsPanel /></SafeSection>
-          </Collapsible>
           <Collapsible title="Messages" label="Recent Messages" badge={unread} defaultOpen={false} bottomCollapse={false}>
             <SafeSection name="Messages"><MessagesPanel /></SafeSection>
           </Collapsible>
@@ -441,13 +369,17 @@ const Content = () => {
           </Collapsible>
         </>
       )}
-      <SafeSection name="Settings"><SettingsPanel /></SafeSection>
+      <Collapsible title="Settings" defaultOpen={false}>
+        <SafeSection name="Settings"><SettingsPanel ready={!!ready} /></SafeSection>
+        {/* Spaced away from Logout so it isn't pressed by accident. */}
+        <BackToTop gap={8} />
+      </Collapsible>
       <SafeSection name="Diagnostics"><DiagnosticsPanel /></SafeSection>
       <PanelSection>
         <BackToTop />
       </PanelSection>
       </div>}
-    </>
+    </div>
   );
 };
 
@@ -480,17 +412,55 @@ export default definePlugin(() => {
   );
 
   // DMs and mentions: the overlay shows them as popups; when it can't, a Steam toast.
+  const toNotificationTarget = (m: any) => ({
+    channel_id: String(m.channel_id),
+    label: m.is_dm
+      ? m.author?.name || m.channel_label || "Direct message"
+      : m.channel_label || m.author?.name || "Message",
+    is_dm: !!m.is_dm,
+    avatar: m.is_dm ? m.author?.avatar ?? null : null,
+    userId: m.is_dm ? m.author?.id ?? null : null,
+    messageId: m.id ? String(m.id) : null,
+  });
+
   const notificationListener = (m: any) => {
+    if (m?.channel_id) {
+      setLastMessageTarget(toNotificationTarget(m));
+    }
     if (!m?.toast) return;
+    const target = m?.channel_id ? toNotificationTarget(m) : null;
+    const hint = messageHint(true);
     safe("Show notification", () =>
       toaster.toast({
         title: m.is_dm ? m.author?.name : `${m.author?.name} · ${m.channel_label}`,
-        body: m.text || "",
+        body: (
+          <div>
+            <div>{m.text || ""}</div>
+            {target && <div style={{ fontSize: 11, opacity: 0.65, marginTop: 2 }}>{hint}</div>}
+          </div>
+        ),
         logo: m.author?.avatar ? <img src={m.author.avatar} style={{ borderRadius: "50%", width: "100%" }} /> : undefined,
-      })
+        duration: 8000,
+        onClick: target ? () => openNotificationConversation(target) : undefined,
+      } as any)
     );
   };
   addEventListener("message", notificationListener);
+
+  const openMessageListener = (d: any) => {
+    if (!d?.channel_id) return;
+    safe("Open message from overlay popup", () =>
+      openNotificationConversation({
+        channel_id: String(d.channel_id),
+        label: d.label || "Message",
+        is_dm: !!d.is_dm,
+        avatar: d.avatar ?? null,
+        userId: d.user_id ?? null,
+        messageId: d.message_id ? String(d.message_id) : null,
+      })
+    );
+  };
+  addEventListener("open_message", openMessageListener);
 
   // Auto Streamer Mode on Go Live: automatically hide names while streaming and restore afterwards.
   let wasLive = false;
@@ -582,6 +552,7 @@ export default definePlugin(() => {
       loadedWait.cancel();
       loggedInWait?.cancel();
       removeEventListener("message", notificationListener);
+      removeEventListener("open_message", openMessageListener);
       removeEventListener("state", autoStreamerListener);
       for (const fn of [unpatchMenu, appLifetimeUnregister, settingsChangeUnregister, cleanupPtt, stopMic, stopCallNotifications, stopCaptchaNotifications, stopLoginHandoff, stopWatchNotices]) {
         try {

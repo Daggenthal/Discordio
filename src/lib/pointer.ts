@@ -76,3 +76,26 @@ export function rightClickProps(fn: () => void): Record<string, any> {
     },
   };
 }
+
+// Steam's DialogButton keeps DOM :focus and .gpfocus (white highlight) after a
+// mouse click until focus moves elsewhere. Call this after mouse-triggered
+// toggle clicks so closed buttons don't stay lit up as if still selected.
+export function clearMouseFocus(target?: EventTarget | null) {
+  const el = (target instanceof HTMLElement ? target : null) || (document.activeElement as HTMLElement | null);
+  if (!el) return;
+  const clear = () => {
+    try {
+      el.blur?.();
+      el.classList?.remove("gpfocus", "gpfocuswithin");
+      const active = document.activeElement as HTMLElement | null;
+      if (active && (active === el || el.contains(active))) {
+        active.blur?.();
+        active.classList?.remove("gpfocus", "gpfocuswithin");
+      }
+    } catch (_) {}
+  };
+  clear();
+  setTimeout(clear, 0);
+  setTimeout(clear, 40);
+  setTimeout(clear, 120);
+}

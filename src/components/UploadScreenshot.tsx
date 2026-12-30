@@ -1,6 +1,6 @@
 import { call, toaster } from "@decky/api";
 import { ButtonItem, DialogButton, Focusable, PanelSectionRow } from "@decky/ui";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Avatar } from "./VoiceChatViews";
 
 type Friend = { id: string; name: string; avatar: string | null; status: string };
@@ -47,18 +47,53 @@ const gameName = (appid: number) => {
 };
 
 // Draws its own focus ring: the picture covers Steam's highlight.
-function ShotTile({ sh, selected, onPick, children }: { sh: Shot; selected: boolean; onPick: (s: Shot) => void; children: any }) {
+function ShotTile({
+  sh,
+  selected,
+  onPick,
+  onFocusTile,
+  onClose,
+  children,
+}: {
+  sh: Shot;
+  selected: boolean;
+  onPick: (s: Shot) => void;
+  onFocusTile?: () => void;
+  onClose?: () => void;
+  children: any;
+}) {
   const [focused, setFocused] = useState(false);
   const [hovered, setHovered] = useState(false);
   const active = focused || hovered;
+  const handleFocus = () => {
+    setFocused(true);
+    onFocusTile?.();
+  };
   return (
     <DialogButton
       onClick={() => onPick(sh)}
+      onCancelButton={
+        onClose
+          ? (e: any) => {
+              try {
+                e?.preventDefault?.();
+                e?.stopPropagation?.();
+              } catch (_) {}
+              onClose();
+            }
+          : undefined
+      }
+      onCancelActionDescription={onClose ? "Close Screenshots" : undefined}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
-      {...({ onGamepadFocus: () => setFocused(true), onGamepadBlur: () => setFocused(false) } as any)}
+      {...({
+        onFocus: handleFocus,
+        onBlur: () => setFocused(false),
+        onGamepadFocus: handleFocus,
+        onGamepadBlur: () => setFocused(false),
+      } as any)}
       style={{
-        width: "calc(33% - 4px)", minWidth: 0, padding: 2, height: "54px", overflow: "hidden", boxSizing: "border-box",
+        width: "calc(33.33% - 3.5px)", minWidth: 0, padding: 2, height: "50px", overflow: "hidden", boxSizing: "border-box",
         cursor: "pointer",
         background: active ? "#ffffff" : "transparent",
         border: selected ? "2px solid #5865f2" : "2px solid transparent",
@@ -71,11 +106,20 @@ function ShotTile({ sh, selected, onPick, children }: { sh: Shot; selected: bool
 }
 
 // Grid of recent screenshots from Steam's screenshot folders.
-export function ShotGrid({ selected, onPick }: { selected: string | null; onPick: (s: Shot) => void }) {
+export function ShotGrid({
+  selected,
+  onPick,
+  onClose,
+}: {
+  selected: string | null;
+  onPick: (s: Shot) => void;
+  onClose?: (via?: "mouse" | "gamepad") => void;
+}) {
   const [shots, setShots] = useState<Shot[] | null>(null);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
   const more = (offset: number) => {
     if (loading) return;
     setLoading(true);
@@ -106,33 +150,91 @@ export function ShotGrid({ selected, onPick }: { selected: string | null; onPick
   if (!shots) return <Hint>Loading screenshots...</Hint>;
   if (error && shots.length === 0) return <Hint>Couldn't load screenshots: {error}</Hint>;
   if (shots.length === 0) return <Hint>No screenshots found. Press Steam + R1 in a game to take one.</Hint>;
+  const maybeLoadMore = () => {
+    const el = scrollRef.current;
+    if (!el || loading || shots.length >= total) return;
+    if (el.scrollTop + el.clientHeight >= el.scrollHeight - 120) more(shots.length);
+  };
   return (
-    <>
-      {/* One focus row per 3 screenshots: a single wrapping row only
-          moved left / right, and down skipped past the whole grid. */}
-      {Array.from({ length: Math.ceil(shots.length / 3) }, (_, r) => shots.slice(r * 3, r * 3 + 3)).map((row, r) => (
-      <PanelSectionRow key={r}>
-        <Focusable style={{ display: "flex", gap: "6px" }} flow-children="row" navEntryPreferPosition={2 as any}>
-          {row.map((sh) => (
-            <ShotTile key={sh.id} sh={sh} selected={sh.id === selected} onPick={onPick}>
-              {sh.thumb ? (
-                <img src={sh.thumb} style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }} />
-              ) : (
-                <span style={{ fontSize: 10 }}>{gameName(sh.appid) || "Screenshot"}</span>
-              )}
-            </ShotTile>
+    <PanelSectionRow>
+      <div
+        ref={scrollRef}
+        onScroll={maybeLoadMore}
+        onWheel={(e) => {
+          if (e.deltaY > 0) maybeLoadMore();
+        }}
+        style={{
+          maxHeight: 220,
+          overflowY: "auto",
+          overflowX: "hidden",
+          overscrollBehavior: "contain",
+          padding: "4px",
+          borderRadius: 8,
+          background: "rgba(0,0,0,0.22)",
+          boxSizing: "border-box",
+          width: "100%",
+        }}
+      >
+        <Focusable
+          onKeyDown={
+            onClose
+              ? (e: any) => {
+                  if (e?.key === "Escape") {
+                    e?.preventDefault?.();
+                    e?.stopPropagation?.();
+                    onClose("gamepad");
+                  }
+                }
+              : undefined
+          }
+          onCancelButton={
+            onClose
+              ? (e: any) => {
+                  try {
+                    e?.preventDefault?.();
+                    e?.stopPropagation?.();
+                  } catch (_) {}
+                  onClose("gamepad");
+                }
+              : undefined
+          }
+          onCancelActionDescription={onClose ? "Close Screenshots" : undefined}
+        >
+          {/* One focus row per 3 screenshots: a single wrapping row only
+              moved left / right, and down skipped past the whole grid. */}
+          {Array.from({ length: Math.ceil(shots.length / 3) }, (_, r) => shots.slice(r * 3, r * 3 + 3)).map((row, r, allRows) => (
+            <div key={r} style={{ padding: "2px 0" }}>
+              <Focusable style={{ display: "flex", gap: "5px" }} flow-children="row" navEntryPreferPosition={2 as any}>
+                {row.map((sh) => (
+                  <ShotTile
+                    key={sh.id}
+                    sh={sh}
+                    selected={sh.id === selected}
+                    onPick={onPick}
+                    onFocusTile={r >= allRows.length - 2 && shots.length < total ? () => more(shots.length) : undefined}
+                    onClose={onClose ? () => onClose("gamepad") : undefined}
+                  >
+                    {sh.thumb ? (
+                      <img src={sh.thumb} style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }} />
+                    ) : (
+                      <span style={{ fontSize: 10 }}>{gameName(sh.appid) || "Screenshot"}</span>
+                    )}
+                  </ShotTile>
+                ))}
+              </Focusable>
+            </div>
           ))}
+          {shots.length < total && (
+            <div
+              onClick={() => more(shots.length)}
+              style={{ textAlign: "center", fontSize: 11, opacity: 0.7, padding: "6px 4px 2px", cursor: "pointer" }}
+            >
+              {loading ? "Loading..." : `Scroll for more (${total - shots.length} left)`}
+            </div>
+          )}
         </Focusable>
-      </PanelSectionRow>
-      ))}
-      {shots.length < total && (
-        <PanelSectionRow>
-          <ButtonItem layout="below" disabled={loading} onClick={() => more(shots.length)}>
-            {loading ? "Loading..." : `Show more (${total - shots.length} left)`}
-          </ButtonItem>
-        </PanelSectionRow>
-      )}
-    </>
+      </div>
+    </PanelSectionRow>
   );
 }
 

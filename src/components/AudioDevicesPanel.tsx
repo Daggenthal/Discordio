@@ -7,7 +7,7 @@ type Outputs = { outputs: { id: string; name: string }[]; output: string | null;
 
 const Heading = ({ children }: { children: any }) => (
   <PanelSectionRow>
-    <div style={{ fontWeight: 700, fontSize: "13px", marginTop: "6px" }}>{children}</div>
+    <div style={{ fontWeight: 700, fontSize: "12.5px", marginTop: "2px" }}>{children}</div>
   </PanelSectionRow>
 );
 

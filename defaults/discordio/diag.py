@@ -86,7 +86,20 @@ def snapshot():
     return {
         "components": comps,
         "errors": list(_errors)[-20:][::-1],
+        "log_count": len(_log),
     }
+
+
+def clear_logs():
+    """Clear buffered plugin logs and recent errors to start a fresh capture."""
+    _log.clear()
+    _errors.clear()
+    _append(time.time(), "I --- Log cleared ---")
+    for fn in list(_listeners):
+        try:
+            fn()
+        except Exception:
+            pass
 
 
 def _append(created, body):

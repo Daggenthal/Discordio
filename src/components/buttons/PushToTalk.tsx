@@ -31,6 +31,7 @@ const LABEL: Record<Action, string> = {
   mic: "mic button",
   answer: "answer shortcut",
   decline: "decline shortcut",
+  reply: "reply shortcut",
   deafen: "deafen shortcut",
   golive: "Go Live shortcut",
   overlay: "overlay shortcut",
@@ -127,7 +128,7 @@ export function CallShortcutsPanel() {
   return (
     <>
       <PanelSectionRow>
-        <div style={{ fontWeight: 700, fontSize: "13px", marginTop: "6px" }}>Call shortcuts</div>
+        <div style={{ fontWeight: 700, fontSize: "12.5px", marginTop: "2px" }}>Call shortcuts</div>
       </PanelSectionRow>
       <PanelSectionRow>
         <div style={{ fontSize: "11px", opacity: 0.7 }}>
@@ -155,6 +156,34 @@ export function CallShortcutsPanel() {
   );
 }
 
+// In Settings: jumping straight to the latest message from the controller.
+export function MessageShortcutPanel() {
+  const s = useShortcuts();
+  const has = safeMask(s.reply.mask) !== 0n;
+  return (
+    <>
+      <PanelSectionRow>
+        <div style={{ fontWeight: 700, fontSize: "12.5px", marginTop: "2px" }}>Message shortcut</div>
+      </PanelSectionRow>
+      <PanelSectionRow>
+        <div style={{ fontSize: 11, opacity: 0.7 }}>
+          Jump directly to the newest incoming message so you can reply without clashing with in-game buttons.
+        </div>
+      </PanelSectionRow>
+      <PanelSectionRow>
+        <ToggleField
+          label="Open Latest Message"
+          description={has ? describe(s.reply.mask) : "No keybind set"}
+          checked={s.reply.enabled && has}
+          disabled={!has}
+          onChange={(v) => update("reply", { enabled: v })}
+        />
+      </PanelSectionRow>
+      <LearnButton action="reply" hint="For example: hold Options/Start, then tap R1" />
+    </>
+  );
+}
+
 const EXTRA_ACTIONS: { key: "deafen" | "golive" | "overlay" | "screenshot"; label: string; hint: string }[] = [
   { key: "deafen", label: "Toggle Deafen", hint: "Mute both your mic and call audio with one combo" },
   { key: "golive", label: "Toggle Go Live", hint: "Start or stop streaming your game while in a call" },
@@ -167,7 +196,7 @@ export function ExtraShortcutsPanel() {
   return (
     <>
       <PanelSectionRow>
-        <div style={{ fontWeight: 700, fontSize: "13px", marginTop: "6px" }}>Quick action shortcuts</div>
+        <div style={{ fontWeight: 700, fontSize: "12.5px", marginTop: "2px" }}>Quick action shortcuts</div>
       </PanelSectionRow>
       <PanelSectionRow>
         <div style={{ fontSize: "11px", opacity: 0.7 }}>

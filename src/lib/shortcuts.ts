@@ -1,4 +1,5 @@
 import { addEventListener, call, removeEventListener, toaster } from "@decky/api";
+import { openLatestMessage } from "./conversationNav";
 import { note } from "./diag";
 
 // Controller shortcuts. The plugin backend reads the physical controllers
@@ -10,17 +11,19 @@ import { note } from "./diag";
 //   mic         press: toggle mute (or hold: push to talk)
 //   answer      while a call is ringing (default: hold Options/Start + R2)
 //   decline     while a call is ringing (default: hold Options/Start + L2)
+//   reply       press: jump straight to the latest message to reply
 //   deafen      press: toggle deafen
 //   golive      press: start or stop Go Live streaming
 //   overlay     press: toggle the in-game overlay
 //   screenshot  press: send the newest Steam screenshot to the active call/chat
 
-export type Action = "mic" | "answer" | "decline" | "deafen" | "golive" | "overlay" | "screenshot";
+export type Action = "mic" | "answer" | "decline" | "reply" | "deafen" | "golive" | "overlay" | "screenshot";
 export type MicMode = "mute" | "ptt";
 export type Bindings = {
   mic: { enabled: boolean; mode: MicMode; mask: string };
   answer: { enabled: boolean; mask: string };
   decline: { enabled: boolean; mask: string };
+  reply: { enabled: boolean; mask: string };
   deafen: { enabled: boolean; mask: string };
   golive: { enabled: boolean; mask: string };
   overlay: { enabled: boolean; mask: string };
@@ -52,6 +55,7 @@ export const DEFAULTS: Bindings = {
   mic: { enabled: false, mode: "mute", mask: "0" },
   answer: { enabled: false, mask: "0" },
   decline: { enabled: false, mask: "0" },
+  reply: { enabled: false, mask: "0" },
   deafen: { enabled: false, mask: "0" },
   golive: { enabled: false, mask: "0" },
   overlay: { enabled: false, mask: "0" },
@@ -88,6 +92,7 @@ function load(): Bindings {
         mic: { ...out.mic, ...v.mic },
         answer: { ...out.answer, ...v.answer },
         decline: { ...out.decline, ...v.decline },
+        reply: { ...out.reply, ...v.reply },
         deafen: { ...out.deafen, ...v.deafen },
         golive: { ...out.golive, ...v.golive },
         overlay: { ...out.overlay, ...v.overlay },
@@ -156,6 +161,13 @@ export function callHint() {
   const a = bindings.answer.enabled && safeMask(bindings.answer.mask) ? `${describe(bindings.answer.mask)} to answer` : "";
   const d = bindings.decline.enabled && safeMask(bindings.decline.mask) ? `${describe(bindings.decline.mask)} to decline` : "";
   return [a, d].filter(Boolean).join(" · ") || "Answer or decline in Discordio (Quick Access Menu)";
+}
+
+// What a message popup / toast tells you to do to reply.
+export function messageHint(clickable = false) {
+  const combo = bindings.reply.enabled && safeMask(bindings.reply.mask) ? describe(bindings.reply.mask) : "";
+  if (clickable) return combo ? `Click to reply · ${combo}` : "Click to reply";
+  return combo ? `${combo} to reply` : "Reply from Discordio in the Quick Access Menu";
 }
 
 // ------------------------------------------------------------ runtime state
@@ -317,6 +329,9 @@ function processMask(device: string, now: bigint) {
         }
       }
     }
+    if (bindings.reply.enabled && edge(now, before, bindings.reply.mask) === 1 && once("reply")) {
+      openLatestMessage();
+    }
     if (bindings.deafen.enabled && edge(now, before, bindings.deafen.mask) === 1 && once("deafen")) {
       call("toggle_deafen").catch(() => {});
       toaster.toast({ title: "Discordio", body: "Deafen toggled" });
@@ -334,7 +349,7 @@ function processMask(device: string, now: bigint) {
 }
 
 function anyEnabled() {
-  return (["mic", "answer", "decline", "deafen", "golive", "overlay", "screenshot"] as const).some(
+  return (["mic", "answer", "decline", "reply", "deafen", "golive", "overlay", "screenshot"] as const).some(
     (k) => bindings[k].enabled && safeMask(bindings[k].mask) !== 0n
   );
 }
@@ -400,6 +415,7 @@ export function update(action: Action, patch: any) {
     }
   }
   call("set_call_hint", callHint()).catch(() => {});
+  call("set_message_hint", messageHint(false)).catch(() => {});
   if (anyEnabled()) ensureListening();
   else stopIfIdle();
   changed();
@@ -461,6 +477,7 @@ export function startShortcuts() {
   if (anyEnabled()) ensureListening();
   syncPttMode();
   call("set_call_hint", callHint()).catch(() => {});
+  call("set_message_hint", messageHint(false)).catch(() => {});
 }
 
 export function stopShortcuts() {

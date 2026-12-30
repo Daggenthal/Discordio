@@ -51,6 +51,7 @@ class OverlayManager:
         self.hold_since = 0.0
         self._wake = None
         self._steam_wake = None
+        self._start_lock = None
 
     def enabled(self, s=None):
         """On, or off but turned on for the call that's ringing / in progress."""
@@ -65,15 +66,16 @@ class OverlayManager:
     def wants_hold(self, s=None):
         """Whether we should temporarily hide Steam's performance overlay (MangoHud).
 
-        When the user turns off 'Hide Performance Overlay', we never hide MangoHud —
-        Discordio renders calls and message popups on Steam's overlay layer instead,
-        so FPS / frametimes and Discordio stay visible at the same time.
+        Message popups and notices always borrow the screen briefly for their
+        duration so they appear in your chosen corner, then restore MangoHud.
+        For calls, turning off 'Hide Performance Overlay in Calls' keeps MangoHud
+        visible instead of hiding it.
         """
         s = s or self.settings.load()
-        if not s.get("overlay_hide_perf", True):
-            return False
         if time.time() < self.notice_until:
             return True
+        if not s.get("overlay_hide_perf", True):
+            return False
         try:
             return bool(self.enabled(s) and self.call_active())
         except Exception:
@@ -89,8 +91,8 @@ class OverlayManager:
         visible, _ = self.perf
         if visible is None:  # couldn't tell: the old rule, mangoapp running at all
             visible = system.process_running("mangoapp")
-        if self.hold:
-            # The performance overlay is off for the call: gamescope's slot is ours.
+        if self.hold and not visible:
+            # The performance overlay is off for the call or notice: gamescope's slot is ours.
             return "gamescope"
         # gamescope shows one external overlay; while the performance
         # overlay has it, draw inside Steam's overlay instead.
@@ -172,12 +174,37 @@ class OverlayManager:
         if self._steam_wake is not None:
             self._steam_wake.set()
 
+    def _ensure_lock(self):
+        if self._start_lock is None:
+            self._start_lock = asyncio.Lock()
+        return self._start_lock
+
     async def show_notice(self, seconds):
-        """Make room for a notice: overlay on and (if allowed) the performance overlay
-        off for that long, then back as it was. False if it can't be shown."""
+        """Make room for a notice: briefly hide MangoHud so overlay.py draws the
+        popup in your chosen corner, then restore it. Returns False if gamescope's
+        overlay slot isn't available (so the caller falls back to a native Steam toast)."""
         s = self.settings.load()
         self.notice_until = time.time() + seconds
         await self._update_hold(s)
+        if self.perf[0] is not False:
+            self.perf = await asyncio.to_thread(system.perf_overlay_state, self.decky)
+        if self.active_engine(s) != "gamescope":
+            self.notice_until = 0.0
+            await self._update_hold(s)
+            return False
+        async with self._ensure_lock():
+            if not self.running and time.monotonic() >= self.retry_at:
+                try:
+                    await self._start()
+                except Exception as e:
+                    self.log.warning(f"Overlay start for notice failed: {e}")
+                    self.notice_until = 0.0
+                    await self._update_hold(s)
+                    return False
+        if not self.running:
+            self.notice_until = 0.0
+            await self._update_hold(s)
+            return False
         self.wake()
         return True
 
@@ -235,8 +262,9 @@ class OverlayManager:
                             except Exception:
                                 pass
                     if active == "gamescope":
-                        if not self.running and time.monotonic() >= self.retry_at:
-                            await self._start()
+                        async with self._ensure_lock():
+                            if not self.running and time.monotonic() >= self.retry_at:
+                                await self._start()
                     elif self.running:
                         await self.stop()  # frees gamescope's slot, e.g. for the FPS overlay
                     if self.proc is not None and self.proc.returncode is not None:

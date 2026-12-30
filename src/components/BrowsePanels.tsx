@@ -2,6 +2,7 @@ import { call, toaster } from "@decky/api";
 import { ButtonItem, DialogButton, Focusable, PanelSection, PanelSectionRow, TextField, ToggleField } from "@decky/ui";
 import { FaComment, FaPhone } from "react-icons/fa";
 import { openChannelConversation, openConversationWith, openSavedConversation } from "./MessagesPanel";
+import { closeConversation, isFavoriteOpen, useActiveConversation } from "../lib/conversationNav";
 import { useEffect, useRef, useState } from "react";
 import { ColorButton } from "./ColorButton";
 import { Avatar, MemberRow, Member } from "./VoiceChatViews";
@@ -212,7 +213,7 @@ function GuildChannels({ guildId, guildName }: { guildId: string; guildName: str
           </ButtonItem>
           </Focusable>
           {ch.members.length > 0 && (
-            <div style={{ paddingLeft: "8px", paddingBottom: "6px" }}>
+            <div style={{ paddingLeft: "8px", paddingBottom: "3px" }}>
               {ch.members.map((m) => (
                 <MemberRow key={m.id} m={m} />
               ))}
@@ -419,7 +420,7 @@ export function FriendsPanel() {
       )}
       {/* Its own scrolling area, so a long list doesn't push everything else
           down; moving through it with the controller scrolls it. */}
-      <div style={{ maxHeight: 420, overflowY: "auto", overflowX: "hidden" }}>
+      <div style={{ maxHeight: 360, overflowY: "auto", overflowX: "hidden" }}>
         <Focusable>
           {list.map((f) => (
             <FriendRow key={f.id} f={f} open={openId === f.id} onToggle={() => setOpenId(openId === f.id ? null : f.id)} />
@@ -465,7 +466,7 @@ function FriendRow({ f, open, onToggle }: { f: Friend; open: boolean; onToggle: 
         onSecondaryButton={() => callFriend(f)}
         onSecondaryActionDescription="Call"
         style={{
-          padding: "8px 6px", borderRadius: 6, cursor: "pointer", userSelect: "none",
+          padding: "6px 6px", borderRadius: 6, cursor: "pointer", userSelect: "none",
           borderBottom: "1px solid rgba(255,255,255,0.12)",
           background: highlighted ? "rgba(255,255,255,0.14)" : "transparent",
           boxShadow: highlighted ? "inset 0 0 0 2px rgba(255,255,255,0.75)" : "none",
@@ -473,16 +474,16 @@ function FriendRow({ f, open, onToggle }: { f: Friend; open: boolean; onToggle: 
       >
         <span style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0, textAlign: "left", width: "100%" }}>
               <span style={{ position: "relative", display: "inline-block", flex: "none" }}>
-                <Avatar src={f.avatar} size={28} />
+                <Avatar src={f.avatar} size={26} />
                 <span
                   style={{
-                    position: "absolute", right: -1, bottom: -1, width: 10, height: 10, borderRadius: "50%",
+                    position: "absolute", right: -1, bottom: -1, width: 9, height: 9, borderRadius: "50%",
                     background: STATUS_COLOR[f.status] || STATUS_COLOR.offline, border: "2px solid #23262e",
                   }}
                 />
               </span>
               <span style={{ flex: 1, minWidth: 0 }}>
-                <span style={{ display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{f.name}</span>
+                <span style={{ display: "block", fontSize: 13.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{f.name}</span>
                 {f.voice && (
                   <span style={{ display: "block", fontSize: 11, opacity: 0.75, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                     🔊 {f.voice.channel_name} · {f.voice.guild_name}
@@ -490,31 +491,31 @@ function FriendRow({ f, open, onToggle }: { f: Friend; open: boolean; onToggle: 
                   </span>
                 )}
               </span>
-              <span style={{ opacity: 0.5, fontSize: 18 }}>{open ? "▾" : "▸"}</span>
+              <span style={{ opacity: 0.5, fontSize: 14 }}>{open ? "▾" : "▸"}</span>
             </span>
       </Focusable>
       {open && (
-        <div style={{ padding: "6px 4px 8px" }}>
-          <Focusable style={{ display: "flex", gap: "6px" }}>
-            <ColorButton color="#23a55a" style={{ padding: "10px 4px", fontSize: 14 }} onClick={() => callFriend(f)}>
+        <div style={{ padding: "4px 2px 6px" }}>
+          <Focusable style={{ display: "flex", gap: "5px" }}>
+            <ColorButton color="#23a55a" style={{ padding: "6px 4px", minHeight: 34, fontSize: 12.5 }} onClick={() => callFriend(f)}>
               <FaPhone /> Call
             </ColorButton>
             <DialogButton
-              style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", justifyContent: "center", gap: 6, padding: "10px 4px", fontSize: 14 }}
+              style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", justifyContent: "center", gap: 5, padding: "6px 4px", minHeight: 34, height: "auto", fontSize: 12.5 }}
               onClick={() => messageFriend(f)}
             >
               <FaComment /> Message
             </DialogButton>
             <div data-dio-key={`friend:${f.id}`} style={{ flex: 1, minWidth: 0, display: "flex" }}>
               <DialogButton
-                style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", justifyContent: "center", gap: 6, padding: "10px 4px", fontSize: 14 }}
+                style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", justifyContent: "center", gap: 5, padding: "6px 4px", minHeight: 34, height: "auto", fontSize: 12.5 }}
                 onClick={() => openProfile(f.id, `friend:${f.id}`, "friends")}
               >
                 <FaUser /> Profile
               </DialogButton>
             </div>
             <DialogButton
-              style={{ flex: "none", minWidth: 40, width: 42, display: "flex", alignItems: "center", justifyContent: "center", padding: "10px 4px" }}
+              style={{ flex: "none", minWidth: 36, width: 36, minHeight: 34, height: "auto", display: "flex", alignItems: "center", justifyContent: "center", padding: "6px 4px" }}
               onClick={() => {
                 const on = toggleFavorite({ id: favKey, userId: f.id, name: f.name, avatar: f.avatar, kind: "dm" });
                 toaster.toast({ title: "Discordio", body: on ? `★ ${f.name} added to Favorites` : `${f.name} removed from Favorites` });
@@ -527,21 +528,21 @@ function FriendRow({ f, open, onToggle }: { f: Friend; open: boolean; onToggle: 
         </div>
       )}
       {open && f.voice && !f.voice.mine && (
-        <div style={{ padding: "0 4px 8px" }}>
-          <Focusable style={{ display: "flex", gap: "6px" }}>
+        <div style={{ padding: "0 2px 6px" }}>
+          <Focusable style={{ display: "flex", gap: "5px" }}>
             <DialogButton
-              style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", justifyContent: "center", gap: 6, padding: "10px 4px", fontSize: 14 }}
+              style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", justifyContent: "center", gap: 5, padding: "6px 4px", minHeight: 34, height: "auto", fontSize: 12.5 }}
               onClick={async () => {
                 const res: any = await call("join_voice", f.voice!.channel_id);
                 report(res, `Joining ${f.voice!.channel_name}`);
                 if (!res?.error) fire("collapse:Friends");
               }}
             >
-              <FaSignInAlt /> Join Their Call
+              <FaSignInAlt /> Join Call
             </DialogButton>
             {f.voice.streaming && (
               <DialogButton
-                style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", justifyContent: "center", gap: 6, padding: "10px 4px", fontSize: 14 }}
+                style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", justifyContent: "center", gap: 5, padding: "6px 4px", minHeight: 34, height: "auto", fontSize: 12.5 }}
                 onClick={() => watchStream(f.id, f.name)}
               >
                 <FaEye /> Watch
@@ -549,10 +550,10 @@ function FriendRow({ f, open, onToggle }: { f: Friend; open: boolean; onToggle: 
             )}
             {f.voice.streaming && (
               <DialogButton
-                style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", justifyContent: "center", gap: 6, padding: "10px 4px", fontSize: 14 }}
+                style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", justifyContent: "center", gap: 5, padding: "6px 4px", minHeight: 34, height: "auto", fontSize: 12.5 }}
                 onClick={() => watchInOverlay(f.id, f.name)}
               >
-                <FaEye /> In Overlay
+                <FaEye /> Overlay
               </DialogButton>
             )}
           </Focusable>
@@ -563,16 +564,82 @@ function FriendRow({ f, open, onToggle }: { f: Friend; open: boolean; onToggle: 
 }
 
 
+function FavoriteRow({
+  label,
+  guild,
+  actionLabel,
+  active,
+  disabled,
+  onActivate,
+  onUnfavorite,
+}: {
+  label: string;
+  guild?: string;
+  actionLabel: string;
+  active: boolean;
+  disabled: boolean;
+  onActivate: () => void;
+  onUnfavorite: () => void;
+}) {
+  const { highlighted, props } = useInteractive(disabled ? undefined : onActivate, { onContext: onUnfavorite });
+  return (
+    <Focusable
+      {...props}
+      onOKActionDescription={actionLabel}
+      onOptionsButton={onUnfavorite}
+      onOptionsActionDescription="Unfavorite"
+      style={{
+        display: "flex",
+        alignItems: "center",
+        gap: 8,
+        width: "100%",
+        boxSizing: "border-box",
+        padding: "6px 8px",
+        borderRadius: 6,
+        cursor: disabled ? "default" : "pointer",
+        userSelect: "none",
+        opacity: disabled ? 0.6 : 1,
+        background: highlighted ? "rgba(255,255,255,0.14)" : "rgba(255,255,255,0.04)",
+        boxShadow: highlighted ? "inset 0 0 0 2px rgba(255,255,255,0.75)" : "none",
+      }}
+    >
+      <FaStar color="#f0b232" style={{ flexShrink: 0, fontSize: 12 }} />
+      <span style={{ flex: 1, minWidth: 0, fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+        {label}
+        {guild && <span style={{ opacity: 0.6, fontSize: 11 }}> · {guild}</span>}
+      </span>
+      <span
+        style={{
+          flex: "none",
+          padding: "3px 10px",
+          borderRadius: 6,
+          fontSize: 11.5,
+          fontWeight: 600,
+          lineHeight: 1.25,
+          background: active ? "rgba(88,101,242,0.45)" : "rgba(255,255,255,0.12)",
+          border: active ? "1px solid #5865f2" : "1px solid rgba(255,255,255,0.12)",
+          color: "#fff",
+        }}
+      >
+        {actionLabel}
+      </span>
+    </Focusable>
+  );
+}
+
 // Favorite voice channels, text channels, and DMs pinned at the top for
 // one-press access. Press Options on any item here to unpin it.
 export function FavoritesPanel() {
   const ui = useUiSettings();
   const favs = useFavorites();
+  const activeConv = useActiveConversation();
+  const [openingId, setOpeningId] = useState<string | null>(null);
   if (!favs.length) return null;
   return (
     <PanelSection title="Favorites">
       {favs.map((f: Favorite) => {
         const kind = f.kind ?? "voice";
+        const isOpen = isFavoriteOpen(f, activeConv);
         const displayName =
           kind === "voice"
             ? ui.hideUsernames ? voiceChannelAlias(f.name) : f.name
@@ -581,42 +648,38 @@ export function FavoritesPanel() {
               : f.name.startsWith("#") ? f.name : `#${f.name}`;
         const displayGuild = f.guild ? (ui.hideUsernames ? serverAlias(f.guild) : f.guild) : "";
         const prefix = kind === "voice" ? "🔊 " : kind === "dm" ? "💬 " : "";
+        const actionLabel = kind === "voice" ? "Join" : isOpen ? "Close" : openingId === f.id ? "..." : "Open";
         return (
           <PanelSectionRow key={f.id}>
-            <Focusable
-              onOptionsButton={() => toggleFavorite(f)}
-              onOptionsActionDescription="Unfavorite"
-              {...rightClickProps(() => toggleFavorite(f))}
-            >
-              <ButtonItem
-                layout="inline"
-                label={
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                    <FaStar color="#f0b232" style={{ flexShrink: 0 }} />
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {prefix}{displayName}
-                      {displayGuild && <span style={{ opacity: 0.6, fontSize: 11 }}> · {displayGuild}</span>}
-                    </span>
-                  </span>
-                }
-                onClick={async () => {
-                  if (kind === "voice") {
-                    const res: any = await call("join_voice", f.id);
-                    report(res, `Joining ${displayName}`);
-                  } else if (kind === "dm") {
-                    if (f.userId) {
-                      openConversationWith({ id: f.userId, name: displayName, avatar: f.avatar ?? null });
-                    } else {
-                      openSavedConversation({ channel_id: f.id, label: displayName, is_dm: true, avatar: f.avatar ?? null });
+            <FavoriteRow
+              label={`${prefix}${displayName}`}
+              guild={displayGuild || undefined}
+              actionLabel={actionLabel}
+              active={isOpen}
+              disabled={openingId === f.id}
+              onUnfavorite={() => toggleFavorite(f)}
+              onActivate={async () => {
+                if (kind === "voice") {
+                  const res: any = await call("join_voice", f.id);
+                  report(res, `Joining ${displayName}`);
+                } else if (isOpen) {
+                  closeConversation();
+                } else if (kind === "dm") {
+                  if (f.userId) {
+                    setOpeningId(f.id);
+                    try {
+                      await openConversationWith({ id: f.userId, name: displayName, avatar: f.avatar ?? null });
+                    } finally {
+                      setOpeningId((cur) => (cur === f.id ? null : cur));
                     }
                   } else {
-                    openChannelConversation({ id: f.id, name: f.name.replace(/^#/, ""), guild: f.guild });
+                    openSavedConversation({ channel_id: f.id, label: displayName, is_dm: true, avatar: f.avatar ?? null });
                   }
-                }}
-              >
-                {kind === "voice" ? "Join" : "Open"}
-              </ButtonItem>
-            </Focusable>
+                } else {
+                  openChannelConversation({ id: f.id, name: f.name.replace(/^#/, ""), guild: f.guild });
+                }
+              }}
+            />
           </PanelSectionRow>
         );
       })}

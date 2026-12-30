@@ -42,7 +42,7 @@ export function MicProcessingPanel() {
   return (
     <>
       <PanelSectionRow>
-        <div style={{ fontWeight: 700, fontSize: "13px", marginTop: "6px" }}>Voice Processing</div>
+        <div style={{ fontWeight: 700, fontSize: "12.5px", marginTop: "2px" }}>Voice Processing</div>
       </PanelSectionRow>
       <PanelSectionRow>
         <ToggleField

@@ -67,7 +67,7 @@ export function AudioCheckPanel() {
   return (
     <>
       <PanelSectionRow>
-        <div style={{ fontWeight: 700, fontSize: "13px", marginTop: "6px" }}>Test</div>
+        <div style={{ fontWeight: 700, fontSize: "12.5px", marginTop: "2px" }}>Test</div>
       </PanelSectionRow>
       <PanelSectionRow>
         <ToggleField
@@ -115,7 +115,7 @@ export function AudioCheckPanel() {
           <div style={{ ...small, color: sound.error ? "#ed4245" : undefined }}>
             {sound.error
               ? `No sound: ${sound.error}`
-              : `Played ${sound.how}. If you heard nothing, pick another speaker or headset in Audio Settings.`}
+              : `Played ${sound.how}. If you heard nothing, pick another speaker or headset above.`}
             {!sound.error && sound.activated === false && " (Sound is still blocked in the Discord view.)"}
           </div>
         </PanelSectionRow>

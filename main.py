@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 
 import decky  # type: ignore
-from aiohttp.web import AppRunner, Application, Response, StreamResponse, TCPSite, get, json_response  # type: ignore
+from aiohttp.web import AppRunner, Application, Response, StreamResponse, TCPSite, get, json_response, options, post  # type: ignore
 
 sys.path.append(decky.DECKY_PLUGIN_DIR)
 
@@ -124,6 +124,7 @@ class Plugin:
     incoming = None       # a call ringing us right now
     captcha = False       # Discord is showing a human check
     call_hint = "Answer or decline in Discordio (Quick Access Menu)"
+    message_hint = "Reply from Discordio in the Quick Access Menu"
     capture_events = []   # recent screen-capture events from the page
     mic_events = []
     port = None
@@ -211,6 +212,8 @@ class Plugin:
             get("/overlay", cls._http_overlay),
             get("/overlay/events", cls._http_overlay_events),
             get("/overlay/pip.jpg", cls._http_pip),
+            post("/overlay/open", cls._http_overlay_open),
+            options("/overlay/open", cls._http_overlay_open_options),
             get("/health", lambda r: json_response({"ok": True, "version": VERSION})),
         ])
         cls.runner = AppRunner(app, access_log=None)
@@ -487,6 +490,13 @@ class Plugin:
         return True
 
     @classmethod
+    async def set_message_hint(cls, text):
+        """How to jump to a message, from the QAM's controller shortcut settings."""
+        cls.message_hint = str(text or "")[:120] or cls.message_hint
+        cls._notify_overlay()
+        return True
+
+    @classmethod
     async def get_incoming_call(cls):
         return _anon(privacy.call, cls.incoming)
 
@@ -534,10 +544,14 @@ class Plugin:
                 await cls._req("setCamerasHidden", {"hidden": True}, timeout=5)
         except Exception as e:
             log.info(f"couldn't apply Hide All Cameras: {e}")
-        try:
-            await cls._req("warmSounds", {}, timeout=5)
-        except Exception as e:
-            log.info(f"couldn't preload Discord sounds: {e}")
+        async def _warm_later():
+            await asyncio.sleep(2.0)
+            try:
+                await cls._req("warmSounds", {}, timeout=10)
+            except Exception as e:
+                log.info(f"couldn't preload Discord sounds: {e}")
+
+        asyncio.get_running_loop().create_task(_warm_later())
 
     _last_unlock = 0.0
 
@@ -780,6 +794,7 @@ class Plugin:
                          "overlay_compact": bool(s.get("overlay_compact", False)),
                          "message_position": s.get("message_position", "top-left"),
                          "message_duration": s.get("message_duration", 8),
+                         "message_hint": cls.message_hint,
                          "pip_position": s.get("pip_position", "bottom-right"),
                          "pip_size": _pip_percent(s.get("pip_size")),
                          "pip_fps": s.get("pip_fps", 30)},
@@ -803,6 +818,41 @@ class Plugin:
             # Re-check pip freshness if frames stop coming in.
             wait = min(wait, 2.0)
         return wait
+
+    @classmethod
+    async def _http_overlay_open_options(cls, request):
+        return Response(status=204, headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "POST, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, X-Discordio-Token",
+        })
+
+    @classmethod
+    async def _http_overlay_open(cls, request):
+        cors = {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}
+        if not cls._overlay_authorized(request):
+            return Response(status=403, headers=cors)
+        try:
+            raw = await request.text()
+            data = json.loads(raw) if raw else {}
+        except Exception:
+            return json_response({"error": "invalid payload"}, status=400, headers=cors)
+        cid = str((data or {}).get("channel_id") or "").strip()
+        if not cid:
+            return json_response({"error": "missing channel_id"}, status=400, headers=cors)
+        payload = {
+            "channel_id": cid,
+            "message_id": str(data.get("message_id")) if data.get("message_id") else None,
+            "label": str(data.get("label") or "Message")[:120],
+            "is_dm": bool(data.get("is_dm")),
+            "avatar": data.get("avatar") if isinstance(data.get("avatar"), str) else None,
+            "user_id": str(data.get("user_id")) if data.get("user_id") else None,
+        }
+        try:
+            await decky.emit("open_message", payload)
+        except Exception as e:
+            log.warning(f"open_message emit failed: {e}")
+        return json_response({"ok": True}, headers=cors)
 
     @classmethod
     async def _http_overlay(cls, request):
@@ -1823,6 +1873,16 @@ class Plugin:
         """Show real names / IDs in Diagnostics and reports (off by default)."""
         cls.settings.update(diag_show_private=bool(show_private))
         return bool(show_private)
+
+    @classmethod
+    async def clear_diagnostics_logs(cls):
+        """Clear plugin logs, recent errors, capture helper logs, and event buffers for a fresh capture."""
+        diag.clear_logs()
+        if getattr(cls, "capture", None) is not None:
+            cls.capture.lines.clear()
+        cls.capture_events.clear()
+        cls.mic_events.clear()
+        return {"ok": True, "cleared_at": time.time()}
 
     @classmethod
     async def run_self_test(cls):

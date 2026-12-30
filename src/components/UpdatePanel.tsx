@@ -74,7 +74,7 @@ export function UpdateBanner() {
   return (
     <PanelSection title="Update available">
       <PanelSectionRow>
-        <div style={{ fontSize: 12, lineHeight: "16px", marginBottom: 10 }}>
+        <div style={{ fontSize: 12, lineHeight: "16px", marginBottom: 4 }}>
           <b>{info.latest}</b> is out (you are on {current}).
           {info.notes && <div style={{ opacity: 0.75, marginTop: 2 }}>{info.notes.split("\n")[0]}</div>}
         </div>

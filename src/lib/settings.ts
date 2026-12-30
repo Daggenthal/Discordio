@@ -15,6 +15,7 @@ export type UiSettings = {
   showBadges: boolean;
   hideUsernames: boolean;
   autoStreamerMode: boolean;
+  invertChat: boolean;
   quickReplies: string[];
 };
 
@@ -25,6 +26,7 @@ const DEFAULTS: UiSettings = {
   showBadges: true,
   hideUsernames: false,
   autoStreamerMode: false,
+  invertChat: false,
   quickReplies: DEFAULT_QUICK_REPLIES,
 };
 

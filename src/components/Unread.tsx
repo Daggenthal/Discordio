@@ -39,10 +39,10 @@ export async function setPopupMute(kind: "guild" | "channel", id: string, name: 
 export function ActionRow({ actions }: { actions: { label: string; onClick: () => void }[] }) {
   return (
     <PanelSectionRow>
-      <div style={{ padding: "4px 0 8px" }}>
-        <Focusable style={{ display: "flex", gap: 8 }}>
+      <div style={{ padding: "2px 0 4px" }}>
+        <Focusable style={{ display: "flex", gap: 6 }}>
           {actions.map((a) => (
-            <DialogButton key={a.label} style={{ flex: 1, minWidth: 0, height: "auto", minHeight: 40, lineHeight: 1.25, fontSize: 13 }} onClick={a.onClick}>
+            <DialogButton key={a.label} style={{ flex: 1, minWidth: 0, height: "auto", minHeight: 34, padding: "4px 6px", lineHeight: 1.2, fontSize: 12 }} onClick={a.onClick}>
               {a.label}
             </DialogButton>
           ))}

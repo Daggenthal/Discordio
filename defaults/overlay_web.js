@@ -13,7 +13,7 @@
     const makeUrls = (c) => {
         const base = String((c && c.stateUrl) || "http://127.0.0.1:65123/overlay").replace(/\/$/, "");
         const qs = c && c.token ? `?token=${encodeURIComponent(c.token)}` : "";
-        return { stateUrl: base + qs, eventsUrl: base + "/events" + qs, pipUrl: base + "/pip.jpg" + qs };
+        return { stateUrl: base + qs, eventsUrl: base + "/events" + qs, pipUrl: base + "/pip.jpg" + qs, openUrl: base + "/open" + qs };
     };
     if (window.__discordioOverlay) {
         if (typeof window.__discordioOverlayUpdate === "function") {
@@ -63,8 +63,11 @@
         display: flex; flex-direction: column; gap: 8px; font-family: "Motiva Sans", "Noto Sans", sans-serif; }
       #discordio-messages .dio-msg { display: flex; gap: 10px; padding: 10px 12px; border-radius: 10px; color: #fff;
         background: rgba(18,18,20,0.82); box-shadow: 0 4px 16px rgba(0,0,0,.4); border-left: 3px solid #5865f2;
-        animation: dio-in .25s ease-out; transition: opacity .4s, transform .4s; }
-      #discordio-messages .dio-msg.leaving { opacity: 0; transform: translateX(-12px); }
+        animation: dio-in .25s ease-out; transition: opacity .4s, transform .2s, background .15s, box-shadow .15s; }
+      #discordio-messages .dio-msg.dio-clickable { pointer-events: auto; cursor: pointer; }
+      #discordio-messages .dio-msg.dio-clickable:hover { background: rgba(34,36,44,0.95);
+        box-shadow: 0 6px 20px rgba(0,0,0,.55), 0 0 0 1.5px rgba(255,255,255,.35); }
+      #discordio-messages .dio-msg.leaving { opacity: 0; transform: translateX(-12px); pointer-events: none; }
       #discordio-messages .dio-msg.dio-call { border-left-color: #23a55a; animation: dio-in .25s ease-out, dio-ring 1s ease-in-out infinite; }
       @keyframes dio-ring { 0%, 100% { box-shadow: 0 4px 16px rgba(0,0,0,.4); } 50% { box-shadow: 0 0 0 3px rgba(35,165,90,.55), 0 4px 16px rgba(0,0,0,.4); } }
       @keyframes dio-in { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; transform: none; } }
@@ -124,13 +127,36 @@
         for (const m of active ? list : []) {
             seen.add(m.id);
             if (cards.has(m.id)) continue;
+            const clickable = m.kind === "message" && !!m.channel_id;
             const card = document.createElement("div");
-            card.className = "dio-msg" + (m.kind === "call" ? " dio-call" : "");
+            card.className = "dio-msg" + (m.kind === "call" ? " dio-call" : "") + (clickable ? " dio-clickable" : "");
+            const defaultHint = clickable
+                ? (settings.message_hint && settings.message_hint.includes("to reply")
+                    ? `Click to reply · ${settings.message_hint.replace(/\s*to reply$/, "")}`
+                    : "Click to reply")
+                : (settings.message_hint || "Reply from Discordio in the Quick Access Menu");
             card.innerHTML = `${m.avatar ? `<img src="${esc(m.avatar)}">` : "<img>"}<div class="dio-msg-body">` +
                 `<div class="dio-msg-name">${esc(m.name)}</div>` +
                 (m.context ? `<div class="dio-msg-ctx">${esc(m.context)}</div>` : "") +
                 `<div class="dio-msg-text">${esc(m.text)}</div>` +
-                `<div class="dio-msg-hint">${esc(m.hint || "Reply from Discordio in the Quick Access Menu")}</div></div>`;
+                `<div class="dio-msg-hint">${esc(m.hint || defaultHint)}</div></div>`;
+            if (clickable) {
+                card.addEventListener("click", (ev) => {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    fetch(urls.openUrl, {
+                        method: "POST",
+                        body: JSON.stringify({
+                            channel_id: m.channel_id,
+                            message_id: m.id,
+                            label: m.channel_label || m.context || m.name,
+                            is_dm: !!m.is_dm,
+                            avatar: m.avatar || null,
+                            user_id: m.user_id || null,
+                        }),
+                    }).catch(() => {});
+                });
+            }
             msgRoot.prepend(card);
             cards.set(m.id, card);
         }

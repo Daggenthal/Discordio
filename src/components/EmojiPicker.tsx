@@ -47,13 +47,13 @@ function EmojiTile({ e, mine, onPick }: { e: Emoji; mine: boolean; onPick: (e: E
       title={e.name}
       onOKActionDescription={mine ? "Remove" : "React"}
       style={{
-        width: 36, height: 36, flex: "none", borderRadius: 8, fontSize: 22, boxSizing: "border-box",
+        width: 32, height: 32, flex: "none", borderRadius: 7, fontSize: 20, boxSizing: "border-box",
         display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer",
         background: highlighted ? "rgba(255,255,255,0.22)" : mine ? "rgba(88,101,242,0.25)" : "transparent",
         border: highlighted ? "2px solid #ffffff" : mine ? "2px solid #5865f2" : "2px solid transparent",
       }}
     >
-      {e.url ? <img src={e.url} alt={e.name} style={{ width: 26, height: 26, objectFit: "contain", pointerEvents: "none" }} /> : e.emoji ?? e.name}
+      {e.url ? <img src={e.url} alt={e.name} style={{ width: 22, height: 22, objectFit: "contain", pointerEvents: "none" }} /> : e.emoji ?? e.name}
     </Focusable>
   );
 }
@@ -66,8 +66,8 @@ function Rows({ list, onPick, mine }: { list: Emoji[]; onPick: (e: Emoji) => voi
       {rows.map((row, r) => (
         <PanelSectionRow key={r}>
           {/* One focus row per line, so up / down move between lines. */}
-          <div style={{ padding: "2px 0" }}>
-            <Focusable style={{ display: "flex", gap: 6 }} flow-children="row" navEntryPreferPosition={MAINTAIN_X as any}>
+          <div style={{ padding: "1px 0" }}>
+            <Focusable style={{ display: "flex", gap: 4 }} flow-children="row" navEntryPreferPosition={MAINTAIN_X as any}>
               {row.map((e) => (
                 <EmojiTile key={e.id || e.name} e={e} mine={mine(e)} onPick={onPick} />
               ))}
@@ -125,20 +125,20 @@ export function EmojiPicker({
     <>
       {onView && (
         <PanelSectionRow>
-          <div style={{ padding: "4px 0 0" }}>
-            <DialogButton style={{ height: "auto", minHeight: 40 }} onClick={onView}>🔍 View Full Screen</DialogButton>
+          <div style={{ padding: "2px 0 0" }}>
+            <DialogButton style={{ height: "auto", minHeight: 34, padding: "4px 8px", fontSize: 12.5 }} onClick={onView}>🔍 View Full Screen</DialogButton>
           </div>
         </PanelSectionRow>
       )}
       {onReply && (
         <PanelSectionRow>
-          <div style={{ padding: "4px 0" }}>
-            <Focusable style={{ display: "flex", gap: 8 }}>
-              <DialogButton style={{ flex: 1, minWidth: 0, height: "auto", minHeight: 40 }} onClick={onReply}>↩ Reply</DialogButton>
-              {onEdit && <DialogButton style={{ flex: 1, minWidth: 0, height: "auto", minHeight: 40 }} onClick={onEdit}>✎ Edit</DialogButton>}
+          <div style={{ padding: "2px 0" }}>
+            <Focusable style={{ display: "flex", gap: 6 }}>
+              <DialogButton style={{ flex: 1, minWidth: 0, height: "auto", minHeight: 34, padding: "4px 6px", fontSize: 12.5 }} onClick={onReply}>↩ Reply</DialogButton>
+              {onEdit && <DialogButton style={{ flex: 1, minWidth: 0, height: "auto", minHeight: 34, padding: "4px 6px", fontSize: 12.5 }} onClick={onEdit}>✎ Edit</DialogButton>}
               {onDelete && (
                 <DialogButton
-                  style={{ flex: 1, minWidth: 0, height: "auto", minHeight: 40, color: confirmDelete ? "#fff" : "#ff6b6b", background: confirmDelete ? "#da373c" : undefined }}
+                  style={{ flex: 1, minWidth: 0, height: "auto", minHeight: 34, padding: "4px 6px", fontSize: 12.5, color: confirmDelete ? "#fff" : "#ff6b6b", background: confirmDelete ? "#da373c" : undefined }}
                   onClick={() => (confirmDelete ? onDelete() : setConfirmDelete(true))}
                 >
                   {confirmDelete ? "Press Again" : "🗑 Delete"}
@@ -165,14 +165,14 @@ export function EmojiPicker({
       {!list && <PanelSectionRow><div style={small}>Loading your emojis...</div></PanelSectionRow>}
       {list?.error && <PanelSectionRow><div style={{ ...small, color: "#ed4245" }}>Couldn't load your emojis: {list.error}</div></PanelSectionRow>}
       <PanelSectionRow>
-        <div style={{ paddingTop: 12, paddingBottom: 4 }}>
-        <Focusable style={{ display: "flex", gap: 8 }}>
+        <div style={{ paddingTop: 4, paddingBottom: 2 }}>
+        <Focusable style={{ display: "flex", gap: 6 }}>
           {!!list?.servers?.length && (
-            <DialogButton style={{ flex: 2, minWidth: 0 }} onClick={() => setAll(!all)}>
+            <DialogButton style={{ flex: 2, minWidth: 0, height: "auto", minHeight: 34, padding: "4px 8px", fontSize: 12.5 }} onClick={() => setAll(!all)}>
               {all ? "Hide Server Emojis" : "Server Emojis"}
             </DialogButton>
           )}
-          <DialogButton style={{ flex: 1, minWidth: 0 }} onClick={onClose}>
+          <DialogButton style={{ flex: 1, minWidth: 0, height: "auto", minHeight: 34, padding: "4px 8px", fontSize: 12.5 }} onClick={onClose}>
             Close
           </DialogButton>
         </Focusable>

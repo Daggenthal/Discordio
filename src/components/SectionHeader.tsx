@@ -10,8 +10,8 @@ export function SectionHeader({ title, open, onToggle, badge }: { title: string;
       {...props}
       onOKActionDescription={open ? "Collapse" : "Show"}
       style={{
-        display: "flex", alignItems: "center", gap: 8, padding: "10px 10px", margin: "0 -10px", borderRadius: 6,
-        fontWeight: 700, fontSize: 13, letterSpacing: "0.06em", textTransform: "uppercase", color: "#fff",
+        display: "flex", alignItems: "center", gap: 6, padding: "7px 10px", margin: "0 -10px", borderRadius: 6,
+        fontWeight: 700, fontSize: 12, letterSpacing: "0.06em", textTransform: "uppercase", color: "#fff",
         cursor: "pointer", userSelect: "none",
         background: highlighted ? "rgba(255,255,255,0.14)" : "transparent",
         boxShadow: highlighted ? "inset 0 0 0 2px rgba(255,255,255,0.75)" : "none",
@@ -36,8 +36,8 @@ export function PlainButton({ children, onClick, center }: { children: any; onCl
     <Focusable
       {...props}
       style={{
-        display: "flex", alignItems: "center", justifyContent: center ? "center" : "flex-start", gap: 8,
-        padding: "10px 10px", margin: "0 -10px", borderRadius: 6, fontSize: 15, color: "#fff",
+        display: "flex", alignItems: "center", justifyContent: center ? "center" : "flex-start", gap: 6,
+        padding: "6px 10px", margin: "0 -10px", borderRadius: 6, fontSize: 13.5, color: "#fff",
         cursor: "pointer", userSelect: "none",
         background: highlighted ? "rgba(255,255,255,0.14)" : "transparent",
         boxShadow: highlighted ? "inset 0 0 0 2px rgba(255,255,255,0.75)" : "none",

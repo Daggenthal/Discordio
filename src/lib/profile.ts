@@ -26,6 +26,12 @@ export function openProfile(userId: string | null, key: string | null = null, wh
   target = { userId, key, where };
   fire("profile-changed");
 }
+export function dismissProfile() {
+  cancelRestore();
+  if (target === null) return;
+  target = null;
+  fire("profile-changed");
+}
 export function closeProfile() {
   cancelRestore();
   const key = target?.key;

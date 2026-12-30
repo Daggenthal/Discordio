@@ -730,7 +730,7 @@ class Overlay:
             ty += 15 * s
             cr.set_font_size(10 * s)
             cr.set_source_rgba(1, 1, 1, 0.5 * a)
-            self.text(cr, m.get("hint") or "Reply from Discordio in the Quick Access Menu", text_x, ty, text_w)
+            self.text(cr, m.get("hint") or settings.get("message_hint") or "Reply from Discordio in the Quick Access Menu", text_x, ty, text_w)
 
     def member_row(self, cr, m, x, y, w, off, alpha, s, row_h=None, avatar_sz=AVATAR):
         rh = row_h if row_h is not None else ROW_H * s

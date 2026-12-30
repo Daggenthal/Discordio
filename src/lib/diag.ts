@@ -95,3 +95,11 @@ export const logSlider = (slider: string, what: string) => {
   });
 };
 export const getSliderLog = () => sliderLog.slice();
+export const clearSliderLog = () => {
+  sliderLog.length = 0;
+  listeners.forEach((l) => {
+    try {
+      l();
+    } catch (_) {}
+  });
+};

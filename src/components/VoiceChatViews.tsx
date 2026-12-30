@@ -73,7 +73,7 @@ export const Avatar = ({ src, size = 24 }: { src: string | null; size?: number }
   );
 
 export const MemberRow = ({ m }: { m: Member }) => (
-  <div style={{ display: "flex", alignItems: "center", gap: "8px", padding: "3px 0", minWidth: 0 }}>
+  <div style={{ display: "flex", alignItems: "center", gap: "6px", padding: "2px 0", minWidth: 0 }}>
     <Avatar src={m.avatar} />
     <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
       {m.name}
@@ -150,7 +150,7 @@ export function VoiceChannelView() {
           <div style={{ fontWeight: 700, fontSize: "15px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
             🔊 {voice.channel_name}
           </div>
-          <div style={{ fontSize: "12px", opacity: 0.7, marginBottom: "6px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          <div style={{ fontSize: "12px", opacity: 0.7, marginBottom: "2px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
             {voice.guild_name} · {voice.members.length} in call
           </div>
         </div>
@@ -269,7 +269,7 @@ function MemberItem({
         </ButtonItem>
       </PanelSectionRow>
       {open && !isMe && (
-        <Focusable style={{ paddingLeft: 12, borderLeft: "2px solid rgba(255,255,255,0.15)", marginLeft: 4 }}>
+        <Focusable style={{ paddingLeft: 10, borderLeft: "2px solid rgba(255,255,255,0.15)", marginLeft: 2 }}>
           <PanelSectionRow>
             <div data-dio-key={`member:${m.id}`}>
               <ButtonItem layout="below" onClick={() => openProfile(m.id, `member:${m.id}`, "call")}>
