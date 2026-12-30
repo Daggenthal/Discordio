@@ -49,8 +49,19 @@ const head = { fontSize: 12, fontWeight: 700, opacity: 0.75, marginBottom: 3 } a
 export function ProfilePanel({ userId, inline }: { userId: string | null; inline?: boolean }) {
   const ui = useUiSettings();
   const [p, setP] = useState<Profile | null>(null);
-  const [badge, setBadge] = useState<number | null>(null);
+  const [badgeHover, setBadgeHover] = useState<number | null>(null);
+  const [badgeFocus, setBadgeFocus] = useState<number | null>(null);
+  const [badgePin, setBadgePin] = useState<number | null>(null);
+  const lastBadgeToggle = useRef(0);
   const backRef = useRef<HTMLDivElement>(null);
+
+  const toggleBadge = (i: number) => {
+    const now = Date.now();
+    if (now - lastBadgeToggle.current < 180) return;
+    lastBadgeToggle.current = now;
+    setBadgePin((cur) => (cur === i ? null : i));
+  };
+  const badge = badgeHover ?? badgeFocus ?? badgePin;
 
   useEffect(() => {
     let alive = true;
@@ -95,7 +106,14 @@ export function ProfilePanel({ userId, inline }: { userId: string | null; inline
 
   return (
     <Focusable
-      // B closes the profile (back to the menu), it doesn't leave Discordio.
+      // B or Escape closes the profile (back to the menu), it doesn't leave Discordio.
+      onKeyDown={(e: any) => {
+        if (e?.key === "Escape") {
+          e?.preventDefault?.();
+          e?.stopPropagation?.();
+          closeProfile();
+        }
+      }}
       onCancelButton={(e: any) => {
         try {
           e?.stopPropagation?.();
@@ -154,22 +172,39 @@ export function ProfilePanel({ userId, inline }: { userId: string | null; inline
               </div>
             </div>
           </PanelSectionRow>
-          {/* Badges: move onto one to read it */}
+          {/* Badges: hover, focus, or click one to read it */}
           {!!p.badges.length && (
             <PanelSectionRow>
               <Focusable style={{ display: "flex", flexWrap: "wrap", gap: 4 }} flow-children="row">
                 {p.badges.map((b, i) => (
                   <Focusable
                     key={b.id}
-                    onActivate={() => setBadge(badge === i ? null : i)}
-                    {...({ onGamepadFocus: () => setBadge(i), onGamepadBlur: () => setBadge((b) => (b === i ? null : b)) } as any)}
+                    tabIndex={0}
+                    title={b.description}
+                    onActivate={() => toggleBadge(i)}
+                    onClick={(e: any) => {
+                      e?.stopPropagation?.();
+                      toggleBadge(i);
+                    }}
+                    onKeyDown={(e: any) => {
+                      if (e?.key === "Enter" || e?.key === " ") {
+                        e?.preventDefault?.();
+                        toggleBadge(i);
+                      }
+                    }}
+                    onMouseEnter={() => setBadgeHover(i)}
+                    onMouseLeave={() => setBadgeHover((h) => (h === i ? null : h))}
+                    onFocus={() => setBadgeFocus(i)}
+                    onBlur={() => setBadgeFocus((f) => (f === i ? null : f))}
+                    {...({ onGamepadFocus: () => setBadgeFocus(i), onGamepadBlur: () => setBadgeFocus((f) => (f === i ? null : f)) } as any)}
                     style={{
                       width: 30, height: 30, borderRadius: 8, display: "flex", alignItems: "center", justifyContent: "center",
+                      cursor: "pointer",
                       border: badge === i ? "2px solid #fff" : "2px solid transparent", boxSizing: "border-box",
                       background: badge === i ? "rgba(255,255,255,0.15)" : "transparent",
                     }}
                   >
-                    {b.icon && <img src={b.icon} style={{ width: 20, height: 20 }} />}
+                    {b.icon && <img src={b.icon} alt={b.description} style={{ width: 20, height: 20, pointerEvents: "none" }} />}
                   </Focusable>
                 ))}
               </Focusable>

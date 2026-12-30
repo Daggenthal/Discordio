@@ -13,6 +13,7 @@ import { Avatar } from "./VoiceChatViews";
 import { ChoiceSlider } from "./ChoiceSlider";
 import { isFavorite, toggleFavorite } from "../lib/favorites";
 import { DEFAULT_QUICK_REPLIES, setUiSetting, useUiSettings } from "../lib/settings";
+import { rightClickProps, useInteractive } from "../lib/pointer";
 import {
   openChannelConversation,
   openConversationWith,
@@ -127,6 +128,7 @@ export function MessagesPanel() {
           <Focusable
             onOptionsButton={() => setActionsFor(actionsFor === c.channel_id ? null : c.channel_id)}
             onOptionsActionDescription="More"
+            {...rightClickProps(() => setActionsFor(actionsFor === c.channel_id ? null : c.channel_id))}
           >
           <ButtonItem
             layout="below"
@@ -657,19 +659,21 @@ function MediaView({ m }: { m: Media }) {
   if (m.kind === "gifv") {
     return <video src={m.url} poster={m.poster} autoPlay loop muted playsInline style={box} />;
   }
-  // Videos: select with A to play / pause (with sound).
+  // Videos: select with A or click to play / pause (with sound).
+  const togglePlay = () => {
+    const v = video.current;
+    if (!v) return;
+    if (v.paused) {
+      v.muted = false;
+      v.play().catch(() => {});
+    } else v.pause();
+  };
+  const { props: videoProps } = useInteractive(togglePlay);
   return (
     <Focusable
-      onActivate={() => {
-        const v = video.current;
-        if (!v) return;
-        if (v.paused) {
-          v.muted = false;
-          v.play().catch(() => {});
-        } else v.pause();
-      }}
+      {...videoProps}
       onOKActionDescription={playing ? "Pause" : "Play"}
-      style={{ position: "relative", display: "inline-block", maxWidth: "100%" }}
+      style={{ position: "relative", display: "inline-block", maxWidth: "100%", cursor: "pointer" }}
     >
       <video
         ref={video}
@@ -720,32 +724,32 @@ function MessageRow({
     if (res?.error) toaster.toast({ title: "Discordio", body: `Couldn't react: ${res.error}` });
     onReacted();
   };
-  const [focused, setFocused] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   // Steam doesn't highlight or scroll to a plain Focusable, so do both here:
   // without it the selection was invisible and the list jumped in big steps.
-  const onFocus = () => {
-    setFocused(true);
-    try {
-      ref.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-    } catch (_) {}
-  };
+  const { highlighted, props: rowProps } = useInteractive(onPick, {
+    onFocusChange: (isFocused) => {
+      if (!isFocused) return;
+      try {
+        ref.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      } catch (_) {}
+    },
+  });
   return (
     <>
       <PanelSectionRow>
         <Focusable
-          onActivate={onPick}
+          {...rowProps}
           onOKActionDescription={picking ? "Close" : "React"}
-          {...({ onGamepadFocus: onFocus, onGamepadBlur: () => setFocused(false) } as any)}
         >
           <div
             ref={ref}
             id={`dio-msg-${m.id}`}
             style={{
               display: "flex", gap: 8, alignItems: "flex-start", ...small,
-              padding: "4px 6px", margin: "0 -6px", borderRadius: 6,
-              background: focused ? "rgba(255,255,255,0.12)" : "transparent",
-              outline: focused ? "2px solid rgba(255,255,255,0.7)" : "2px solid transparent",
+              padding: "4px 6px", margin: "0 -6px", borderRadius: 6, cursor: "pointer",
+              background: highlighted ? "rgba(255,255,255,0.12)" : "transparent",
+              outline: highlighted ? "2px solid rgba(255,255,255,0.7)" : "2px solid transparent",
               scrollMarginBlock: "40px",
             }}
           >

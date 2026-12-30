@@ -16,6 +16,7 @@ import { openProfile, useProfileTarget } from "../lib/profile";
 import { ProfilePanel } from "./ProfileView";
 import { FaUser } from "react-icons/fa";
 import { ActionRow, MutedIcon, UnreadBadge, markRead, setPopupMute } from "./Unread";
+import { rightClickProps, useInteractive } from "../lib/pointer";
 
 type Guild = { id: string; name: string; icon: string | null; unread?: boolean; mentions?: number; muted?: boolean };
 type TextChannel = { id: string; name: string; unread?: boolean; mentions?: number; muted?: boolean };
@@ -100,7 +101,11 @@ function TextChannels({ guildId, guildName }: { guildId: string; guildName: stri
         channels?.map((c) => (
           <div key={c.id}>
           <PanelSectionRow>
-            <Focusable onOptionsButton={() => setActionsFor(actionsFor === c.id ? null : c.id)} onOptionsActionDescription="More">
+            <Focusable
+              onOptionsButton={() => setActionsFor(actionsFor === c.id ? null : c.id)}
+              onOptionsActionDescription="More"
+              {...rightClickProps(() => setActionsFor(actionsFor === c.id ? null : c.id))}
+            >
             <ButtonItem
               layout="inline"
               label={
@@ -187,6 +192,11 @@ function GuildChannels({ guildId, guildName }: { guildId: string; guildName: str
               setFavTick((n) => n + 1);
             }}
             onOptionsActionDescription={isFavorite(ch.id) ? "Unfavorite" : "Favorite"}
+            {...rightClickProps(() => {
+              const on = toggleFavorite({ id: ch.id, name: ch.name, guild: guildName, kind: "voice" });
+              toaster.toast({ title: "Discordio", body: on ? `★ ${ch.name} added to Favorites` : `${ch.name} removed from Favorites` });
+              setFavTick((n) => n + 1);
+            })}
           >
           <ButtonItem
             layout="inline"
@@ -258,7 +268,11 @@ export function ServersPanel() {
       {guilds.map((g) => (
         <div key={g.id}>
           <PanelSectionRow>
-            <Focusable onOptionsButton={() => setActionsFor(actionsFor === g.id ? null : g.id)} onOptionsActionDescription="More">
+            <Focusable
+              onOptionsButton={() => setActionsFor(actionsFor === g.id ? null : g.id)}
+              onOptionsActionDescription="More"
+              {...rightClickProps(() => setActionsFor(actionsFor === g.id ? null : g.id))}
+            >
             <ButtonItem
               layout="inline"
               label={
@@ -276,6 +290,7 @@ export function ServersPanel() {
                 setOpen(next);
                 try {
                   if (next) localStorage.setItem(KEY_GUILD, next);
+                  else localStorage.removeItem(KEY_GUILD);
                 } catch (_) {}
               }}
             >
@@ -432,29 +447,28 @@ const messageFriend = (f: Friend) => {
   openConversationWith(f);
 };
 
-// A friend: A shows Call / Message, X calls, Options opens your messages.
+// A friend: A / click shows Call / Message, X calls, Options / right-click opens your messages.
 function FriendRow({ f, open, onToggle }: { f: Friend; open: boolean; onToggle: () => void }) {
-  const [focused, setFocused] = useState(false);
+  const { highlighted, props } = useInteractive(onToggle, { onContext: () => messageFriend(f) });
   const [, setFavTick] = useState(0);
   const favKey = `dm-user:${f.id}`;
   const pinned = isFavorite(favKey);
   return (
     <>
-      {/* A plain row with a line under it (no grey button); lights up when selected. */}
+      {/* A plain row with a line under it (no grey button); lights up when selected or hovered. */}
       <Focusable
         data-dio-key={`friend-row:${f.id}`}
-        onActivate={onToggle}
+        {...props}
         onOKActionDescription={open ? "Close" : "Options"}
         onOptionsButton={() => messageFriend(f)}
         onOptionsActionDescription="Message"
         onSecondaryButton={() => callFriend(f)}
         onSecondaryActionDescription="Call"
-        {...({ onGamepadFocus: () => setFocused(true), onGamepadBlur: () => setFocused(false) } as any)}
         style={{
-          padding: "8px 6px", borderRadius: 6,
+          padding: "8px 6px", borderRadius: 6, cursor: "pointer", userSelect: "none",
           borderBottom: "1px solid rgba(255,255,255,0.12)",
-          background: focused ? "rgba(255,255,255,0.14)" : "transparent",
-          boxShadow: focused ? "inset 0 0 0 2px rgba(255,255,255,0.75)" : "none",
+          background: highlighted ? "rgba(255,255,255,0.14)" : "transparent",
+          boxShadow: highlighted ? "inset 0 0 0 2px rgba(255,255,255,0.75)" : "none",
         }}
       >
         <span style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0, textAlign: "left", width: "100%" }}>
@@ -572,6 +586,7 @@ export function FavoritesPanel() {
             <Focusable
               onOptionsButton={() => toggleFavorite(f)}
               onOptionsActionDescription="Unfavorite"
+              {...rightClickProps(() => toggleFavorite(f))}
             >
               <ButtonItem
                 layout="inline"

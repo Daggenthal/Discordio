@@ -1,6 +1,7 @@
 import { call } from "@decky/api";
 import { DialogButton, Focusable, PanelSectionRow } from "@decky/ui";
 import { useEffect, useState } from "react";
+import { useInteractive } from "../lib/pointer";
 
 export type Emoji = { id: string | null; name: string; animated?: boolean; url?: string | null; emoji?: string | null };
 type Server = { id: string; name: string; icon: string | null; emojis: Emoji[] };
@@ -39,20 +40,20 @@ const small = { fontSize: "11px", opacity: 0.7, margin: "4px 0 2px" };
 // A plain, transparent tile (Steam's buttons are grey and taller than an
 // emoji, so they overlapped the row above); selection draws its own ring.
 function EmojiTile({ e, mine, onPick }: { e: Emoji; mine: boolean; onPick: (e: Emoji) => void }) {
-  const [focused, setFocused] = useState(false);
+  const { highlighted, props } = useInteractive(() => onPick(e));
   return (
     <Focusable
-      onActivate={() => onPick(e)}
+      {...props}
+      title={e.name}
       onOKActionDescription={mine ? "Remove" : "React"}
-      {...({ onGamepadFocus: () => setFocused(true), onGamepadBlur: () => setFocused(false) } as any)}
       style={{
         width: 36, height: 36, flex: "none", borderRadius: 8, fontSize: 22, boxSizing: "border-box",
-        display: "flex", alignItems: "center", justifyContent: "center",
-        background: focused ? "rgba(255,255,255,0.22)" : mine ? "rgba(88,101,242,0.25)" : "transparent",
-        border: focused ? "2px solid #ffffff" : mine ? "2px solid #5865f2" : "2px solid transparent",
+        display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer",
+        background: highlighted ? "rgba(255,255,255,0.22)" : mine ? "rgba(88,101,242,0.25)" : "transparent",
+        border: highlighted ? "2px solid #ffffff" : mine ? "2px solid #5865f2" : "2px solid transparent",
       }}
     >
-      {e.url ? <img src={e.url} alt={e.name} style={{ width: 26, height: 26, objectFit: "contain" }} /> : e.emoji ?? e.name}
+      {e.url ? <img src={e.url} alt={e.name} style={{ width: 26, height: 26, objectFit: "contain", pointerEvents: "none" }} /> : e.emoji ?? e.name}
     </Focusable>
   );
 }

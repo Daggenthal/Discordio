@@ -49,7 +49,8 @@ import { reopenAfterUpdate } from "./lib/reopen";
 import { IncomingCallBanner, startCallNotifications } from "./components/IncomingCall";
 import { CaptchaBanner, startCaptchaNotifications } from "./components/CaptchaBanner";
 import { useEffect, useRef, useState } from "react";
-import { fire, on, remember, restored, takeExpand } from "./lib/events";
+import { fire, getSectionState, on, remember, restored, setSectionState, takeExpand } from "./lib/events";
+import { useInteractive } from "./lib/pointer";
 import { UploadScreenshot } from "./components/UploadScreenshot";
 import { OpenDiscordButton } from "./components/buttons/OpenCloseDiscordButton";
 import { DiagnosticsPanel } from "./components/DiagnosticsPanel";
@@ -116,12 +117,19 @@ const Collapsible = ({
   defaultOpen: boolean;
   bottomCollapse?: boolean;
 }) => {
-  const [open, setOpenRaw] = useState(() => restored<boolean>(`section:${title}`) ?? (takeExpand(title) || defaultOpen));
+  const [open, setOpenRaw] = useState(() => {
+    if (takeExpand(title)) return true;
+    const saved = getSectionState(title);
+    if (saved !== undefined) return saved;
+    return restored<boolean>(`section:${title}`) ?? defaultOpen;
+  });
   const setOpen = (v: boolean) => {
+    setSectionState(title, v);
     remember(`section:${title}`, v);
     setOpenRaw(v);
   };
   useEffect(() => {
+    setSectionState(title, open);
     remember(`section:${title}`, open);
   }, []);
   // e.g. joining a voice channel collapses Servers, so Call / Go Live is in view.
@@ -207,19 +215,19 @@ const ProfileLine = ({ state }: { state: any }) => {
   );
 };
 
-// Your name row can be selected (with a glow) and opens your profile card.
+// Your name row can be selected (with a glow) or clicked and opens your profile card.
 const SelectableProfile = ({ state }: { state: any }) => {
-  const [focused, setFocused] = useState(false);
+  const { highlighted, props } = useInteractive(() => openProfile(null, "me"));
   return (
     <Focusable
       data-dio-key="me"
-      onActivate={() => openProfile(null, "me")}
+      {...props}
       onOKActionDescription="View Profile"
-      {...({ onGamepadFocus: () => setFocused(true), onGamepadBlur: () => setFocused(false) } as any)}
       style={{
         width: "100%", borderRadius: 10, padding: "6px 8px", margin: "0 -8px", boxSizing: "content-box",
-        background: focused ? "rgba(255,255,255,0.12)" : "transparent",
-        boxShadow: focused ? "0 0 0 2px #fff, 0 0 12px rgba(255,255,255,0.45)" : "none",
+        cursor: "pointer", userSelect: "none",
+        background: highlighted ? "rgba(255,255,255,0.12)" : "transparent",
+        boxShadow: highlighted ? "0 0 0 2px #fff, 0 0 12px rgba(255,255,255,0.45)" : "none",
         transition: "box-shadow .1s, background .1s",
       }}
     >
@@ -251,17 +259,25 @@ const SettingsPanel = () => {
       <PanelSectionRow>
         <ToggleField
           label="Auto-open Servers"
-          description="Show the server list expanded when you open Discordio"
+          description="Show the server list expanded when you first open Discordio"
           checked={ui.autoOpenServers}
-          onChange={(v) => setUiSetting("autoOpenServers", v)}
+          onChange={(v) => {
+            setUiSetting("autoOpenServers", v);
+            setSectionState("Servers", v);
+            fire(v ? "expand:Servers" : "collapse:Servers");
+          }}
         />
       </PanelSectionRow>
       <PanelSectionRow>
         <ToggleField
           label="Auto-open Friends"
-          description="Show the friends list expanded when you open Discordio"
+          description="Show the friends list expanded when you first open Discordio"
           checked={ui.autoOpenFriends}
-          onChange={(v) => setUiSetting("autoOpenFriends", v)}
+          onChange={(v) => {
+            setUiSetting("autoOpenFriends", v);
+            setSectionState("Friends", v);
+            fire(v ? "expand:Friends" : "collapse:Friends");
+          }}
         />
       </PanelSectionRow>
       <PanelSectionRow>

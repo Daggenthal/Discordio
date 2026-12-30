@@ -1,20 +1,20 @@
 import { Focusable } from "@decky/ui";
-import { useState } from "react";
+import { useInteractive } from "../lib/pointer";
 
 // A section's title that is itself the open / close control (instead of a
 // separate "Show ..." button under it).
 export function SectionHeader({ title, open, onToggle, badge }: { title: string; open: boolean; onToggle: () => void; badge?: number }) {
-  const [focused, setFocused] = useState(false);
+  const { highlighted, props } = useInteractive(onToggle);
   return (
     <Focusable
-      onActivate={onToggle}
+      {...props}
       onOKActionDescription={open ? "Collapse" : "Show"}
-      {...({ onGamepadFocus: () => setFocused(true), onGamepadBlur: () => setFocused(false) } as any)}
       style={{
         display: "flex", alignItems: "center", gap: 8, padding: "10px 10px", margin: "0 -10px", borderRadius: 6,
         fontWeight: 700, fontSize: 13, letterSpacing: "0.06em", textTransform: "uppercase", color: "#fff",
-        background: focused ? "rgba(255,255,255,0.14)" : "transparent",
-        boxShadow: focused ? "inset 0 0 0 2px rgba(255,255,255,0.75)" : "none",
+        cursor: "pointer", userSelect: "none",
+        background: highlighted ? "rgba(255,255,255,0.14)" : "transparent",
+        boxShadow: highlighted ? "inset 0 0 0 2px rgba(255,255,255,0.75)" : "none",
       }}
     >
       <span style={{ flex: 1 }}>{title}</span>
@@ -31,16 +31,16 @@ export function SectionHeader({ title, open, onToggle, badge }: { title: string;
 // A plain, borderless row that acts as a button (no grey box), with the
 // same selection highlight as the section titles.
 export function PlainButton({ children, onClick, center }: { children: any; onClick: () => void; center?: boolean }) {
-  const [focused, setFocused] = useState(false);
+  const { highlighted, props } = useInteractive(onClick);
   return (
     <Focusable
-      onActivate={onClick}
-      {...({ onGamepadFocus: () => setFocused(true), onGamepadBlur: () => setFocused(false) } as any)}
+      {...props}
       style={{
         display: "flex", alignItems: "center", justifyContent: center ? "center" : "flex-start", gap: 8,
         padding: "10px 10px", margin: "0 -10px", borderRadius: 6, fontSize: 15, color: "#fff",
-        background: focused ? "rgba(255,255,255,0.14)" : "transparent",
-        boxShadow: focused ? "inset 0 0 0 2px rgba(255,255,255,0.75)" : "none",
+        cursor: "pointer", userSelect: "none",
+        background: highlighted ? "rgba(255,255,255,0.14)" : "transparent",
+        boxShadow: highlighted ? "inset 0 0 0 2px rgba(255,255,255,0.75)" : "none",
       }}
     >
       {children}

@@ -16,17 +16,22 @@ const MAINTAIN_X = 2;
 // draw our own ring so you can see which GIF is selected.
 function GifTile({ g, onPick }: { g: Gif; onPick: (g: Gif) => void }) {
   const [focused, setFocused] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const active = focused || hovered;
   const fill = { width: "100%", height: "100%", objectFit: "cover", display: "block", borderRadius: 4 } as const;
   return (
     <DialogButton
       onClick={() => onPick(g)}
       onOKActionDescription="Send"
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
       {...({ onGamepadFocus: () => setFocused(true), onGamepadBlur: () => setFocused(false) } as any)}
       style={{
         flex: "0 0 calc(50% - 3px)", minWidth: 0, height: 84, padding: 3, overflow: "hidden", boxSizing: "border-box",
-        background: focused ? "#ffffff" : "rgba(255,255,255,0.08)",
-        boxShadow: focused ? "0 0 0 2px #ffffff, 0 0 12px rgba(255,255,255,0.6)" : "none",
-        transform: focused ? "scale(1.03)" : "none",
+        cursor: "pointer",
+        background: active ? "#ffffff" : "rgba(255,255,255,0.08)",
+        boxShadow: active ? "0 0 0 2px #ffffff, 0 0 12px rgba(255,255,255,0.6)" : "none",
+        transform: active ? "scale(1.03)" : "none",
         transition: "transform 80ms, box-shadow 80ms",
       }}
     >

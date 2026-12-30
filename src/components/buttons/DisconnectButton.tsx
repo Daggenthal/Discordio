@@ -7,6 +7,8 @@ import { FaPhoneSlash } from "react-icons/fa";
 // Only shown while you're in a call (it does nothing otherwise).
 export function DisconnectButton() {
   const [focused, setFocused] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const active = focused || hovered;
   const on = () => setFocused(true);
   const off = () => setFocused(false);
   return (
@@ -16,6 +18,8 @@ export function DisconnectButton() {
       }}
       onFocus={on}
       onBlur={off}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
       {...({ onGamepadFocus: on, onGamepadBlur: off } as any)}
       style={{
         height: "40px",
@@ -25,8 +29,9 @@ export function DisconnectButton() {
         marginRight: "10px",
         background: "#da373c",
         color: "#fff",
-        boxShadow: focused ? "0 0 0 3px #fff, 0 0 12px rgba(255,255,255,0.6)" : "none",
-        filter: focused ? "brightness(1.2)" : "none",
+        cursor: "pointer",
+        boxShadow: active ? "0 0 0 3px #fff, 0 0 12px rgba(255,255,255,0.6)" : "none",
+        filter: active ? "brightness(1.2)" : "none",
       }}
     >
       <FaPhoneSlash />

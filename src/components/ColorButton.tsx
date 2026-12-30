@@ -19,6 +19,8 @@ export function ColorButton({
   children: any;
 }) {
   const [focused, setFocused] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const active = focused || hovered;
   const on = () => setFocused(true);
   const off = () => setFocused(false);
   return (
@@ -27,19 +29,22 @@ export function ColorButton({
       onClick={onClick}
       onFocus={on}
       onBlur={off}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
       {...({ onGamepadFocus: on, onGamepadBlur: off } as any)}
       style={{
         flex: 1,
         minWidth: 0,
         background: color,
         color: "#fff",
+        cursor: disabled ? "default" : "pointer",
         display: "flex",
         alignItems: "center",
         justifyContent: "center",
         gap: 6,
-        boxShadow: focused ? "0 0 0 3px #fff, 0 0 12px rgba(255,255,255,0.6)" : "none",
-        filter: focused ? "brightness(1.2)" : "none",
-        transform: focused ? "scale(1.03)" : "none",
+        boxShadow: active ? "0 0 0 3px #fff, 0 0 12px rgba(255,255,255,0.6)" : "none",
+        filter: active ? "brightness(1.2)" : "none",
+        transform: active ? "scale(1.03)" : "none",
         transition: "box-shadow .1s, filter .1s, transform .1s",
         ...(style || {}),
       }}

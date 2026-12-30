@@ -49,15 +49,20 @@ const gameName = (appid: number) => {
 // Draws its own focus ring: the picture covers Steam's highlight.
 function ShotTile({ sh, selected, onPick, children }: { sh: Shot; selected: boolean; onPick: (s: Shot) => void; children: any }) {
   const [focused, setFocused] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const active = focused || hovered;
   return (
     <DialogButton
       onClick={() => onPick(sh)}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
       {...({ onGamepadFocus: () => setFocused(true), onGamepadBlur: () => setFocused(false) } as any)}
       style={{
         width: "calc(33% - 4px)", minWidth: 0, padding: 2, height: "54px", overflow: "hidden", boxSizing: "border-box",
-        background: focused ? "#ffffff" : "transparent",
+        cursor: "pointer",
+        background: active ? "#ffffff" : "transparent",
         border: selected ? "2px solid #5865f2" : "2px solid transparent",
-        boxShadow: focused ? "0 0 0 2px #ffffff, 0 0 10px rgba(255,255,255,0.6)" : "none",
+        boxShadow: active ? "0 0 0 2px #ffffff, 0 0 10px rgba(255,255,255,0.6)" : "none",
       }}
     >
       {children}

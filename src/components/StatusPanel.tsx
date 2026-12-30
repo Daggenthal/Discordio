@@ -105,7 +105,16 @@ export function StatusPanel({ status }: { status?: { status: string; custom: str
             </PanelSectionRow>
           ))}
           <PanelSectionRow>
-            <TextField label="Custom status" value={custom} onChange={(e) => setCustom(e.target.value)} />
+            <TextField
+              label="Custom status"
+              value={custom}
+              onChange={(e) => setCustom(e.target.value)}
+              onKeyDown={(e: any) =>
+                e.key === "Enter" &&
+                !busy &&
+                set(null, custom, custom.trim() || shown ? "Custom status set" : "Custom status cleared")
+              }
+            />
           </PanelSectionRow>
           {/* The emoji in front of it: your current one, or a newly picked one. */}
           <PanelSectionRow>
