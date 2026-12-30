@@ -22,7 +22,15 @@ const getReactTree = () => {
     return tree
 }
 
+let currentUnpatch: (() => void) | null = null;
+
 export const patchMenu = () => {
+    if (currentUnpatch) {
+        try {
+            currentUnpatch();
+        } catch (_) {}
+        currentUnpatch = null;
+    }
     const menuNode = findInReactTree(getReactTree(), (node: { memoizedProps: { navID: string } }) => node?.memoizedProps?.navID == 'MainNavMenuContainer')
     if (!menuNode || !menuNode.return?.type) {
         // Thrown so the caller records it in diagnostics; the QAM
@@ -41,7 +49,7 @@ export const patchMenu = () => {
             ret.props.children.props.children[0].type = patchedInnerMenu
         } else {
             afterPatch(ret.props.children.props.children[0], 'type', (_: any, ret: any) => {
-                const isMenuItemElt = (e: any) => e.props?.label && e.props.onFocus && e.props.route && e.type?.toString;
+                const isMenuItemElt = (e: any) => e?.props?.label && e.props.onFocus && e.props.route && e.type?.toString;
                 const menuItems = findInReactTree(ret, (node: any[]) => Array.isArray(node) && node.some(isMenuItemElt)) as Array<any>;
 
                 if (!menuItems) {
@@ -62,10 +70,15 @@ export const patchMenu = () => {
                         MenuItemComponent={menuItem.type}
                     />
 
-                const browserPosition = Number.parseInt(localStorage.getItem("DECKCORD_MENU_POSITION") || "3" as string);
+                const rawPos = Number.parseInt(localStorage.getItem("DECKCORD_MENU_POSITION") || "3", 10);
+                const browserPosition = Number.isFinite(rawPos) ? Math.max(1, Math.min(9, rawPos)) : 3;
 
-                if (browserPosition === 9) menuItems.splice(itemIndexes[itemIndexes.length - 1] + 1, 0, newItem)
-                else menuItems.splice(itemIndexes[browserPosition - 1], 0, newItem)
+                if (browserPosition === 9 || browserPosition > itemIndexes.length) {
+                    const lastIdx = itemIndexes.length ? itemIndexes[itemIndexes.length - 1] + 1 : menuItems.length;
+                    menuItems.splice(lastIdx, 0, newItem);
+                } else {
+                    menuItems.splice(itemIndexes[browserPosition - 1], 0, newItem);
+                }
 
                 return ret
             })
@@ -78,12 +91,17 @@ export const patchMenu = () => {
         menuNode.return.alternate.type = menuNode.return.type;
     }
 
-    return () => {
-        menuNode.return.type = orig
-        if (menuNode.return.alternate) {
-            menuNode.return.alternate.type = menuNode.return.type;
+    const unpatch = () => {
+        if (menuNode.return.type === menuWrapper) menuNode.return.type = orig;
+        if (menuNode.return.alternate && menuNode.return.alternate.type === menuWrapper) {
+            menuNode.return.alternate.type = orig;
         }
-    }
+        if (currentUnpatch === unpatch) currentUnpatch = null;
+    };
+    currentUnpatch = unpatch;
+    return () => {
+        if (currentUnpatch) currentUnpatch();
+    };
 }
 
 function getMenuItemIndexes(items: any[]) {
@@ -96,7 +114,7 @@ interface MenuItemWrapperProps extends MainMenuItemProps {
 }
 
 const MenuItemWrapper: FC<MenuItemWrapperProps> = ({ MenuItemComponent, label, useIconAsProp, ...props }) => {
-
+    const savedPos = Number.parseInt(localStorage.getItem("DECKCORD_MENU_POSITION") || "3", 10);
     const choosePosition: any = new (Dropdown as any)({
         rgOptions: [
             { label: '1', data: 1 },
@@ -109,9 +127,9 @@ const MenuItemWrapper: FC<MenuItemWrapperProps> = ({ MenuItemComponent, label, u
             { label: '8', data: 8 },
             { label: '9', data: 9 },
         ],
-        selectedOption: 1,
+        selectedOption: Number.isFinite(savedPos) ? Math.max(1, Math.min(9, savedPos)) : 3,
         onChange: (data: any) => {
-            localStorage.setItem("DECKCORD_MENU_POSITION", data.data);
+            localStorage.setItem("DECKCORD_MENU_POSITION", String(data.data));
             patchMenu();
         }
     });

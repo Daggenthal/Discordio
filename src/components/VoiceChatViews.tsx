@@ -110,7 +110,11 @@ export function VoiceChannelView() {
     // mounts when you join; remember the last call across mounts so
     // reopening the menu in the same call doesn't jump again.
     const id = voice?.channel_id ?? null;
-    if (!id || lastSeenCall === id) return;
+    if (!id) {
+      lastSeenCall = null;
+      return;
+    }
+    if (lastSeenCall === id) return;
     lastSeenCall = id;
     const t = setTimeout(() => {
       const root = anchor.current;

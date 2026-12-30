@@ -16,3 +16,9 @@ export function serverAlias(name: string) {
   const h = hash("s:" + name);
   return `${ADJ[Math.floor(h / 7) % ADJ.length]} ${PLACES[Math.floor(h / 131) % PLACES.length]}`;
 }
+
+export function voiceChannelAlias(name: string) {
+  if (!name) return name;
+  const h = hash("vc:" + name);
+  return `${ADJ[Math.floor(h / 11) % ADJ.length]} Room`;
+}

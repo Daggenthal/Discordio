@@ -13,9 +13,14 @@ export function MicProcessingPanel() {
   const pending = useRef<any>(null);
 
   useEffect(() => {
+    let alive = true;
     call<[], Mode>("get_voice_mode")
-      .then((m) => setMode(m && !m.error ? m : null))
+      .then((m) => alive && setMode(m && !m.error ? m : null))
       .catch(() => {});
+    return () => {
+      alive = false;
+      clearTimeout(pending.current);
+    };
   }, []);
 
   const toggle = async (key: keyof Processing, v: boolean) => {

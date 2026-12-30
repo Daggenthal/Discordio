@@ -1,7 +1,7 @@
 FROM ghcr.io/steamdeckhomebrew/holo-base:3.7.20
  
 RUN mkdir /pacman
-RUN sed 's/# ParallelDownloads = 10/ParallelDownloads = 1/' /etc/pacman.conf
+RUN sed -i 's/# ParallelDownloads = 10/ParallelDownloads = 1/' /etc/pacman.conf
 #For some reason connection gets closed if i try to download too much stuff concurrently
 
 RUN pacman -Sydd --noconfirm --root /pacman --dbpath /var/lib/pacman \

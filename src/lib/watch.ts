@@ -27,7 +27,7 @@ export const endFullScreen = async () => {
 export const watchInOverlay = async (userId: string, name: string) => {
   // Pressing it again for the same stream closes the picture.
   const cur: any = await call("get_pip").catch(() => null);
-  if (cur?.on && cur.user_id === userId) {
+  if (cur?.on && cur.user_id === userId && cur.kind !== "camera") {
     await stopWatching();
     toaster.toast({ title: "Discordio", body: `Stopped watching ${name}'s stream` });
     return;

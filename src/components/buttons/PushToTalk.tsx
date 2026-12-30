@@ -5,9 +5,11 @@ import { ChoiceSlider } from "../ChoiceSlider";
 import {
   Action,
   MicMode,
+  cancelLearning,
   describe,
   getBindings,
   learning,
+  safeMask,
   startLearning,
   startShortcuts,
   stopShortcuts,
@@ -33,7 +35,7 @@ function LearnButton({ action, hint }: { action: Action; hint: string }) {
   const l = learning();
   const mine = !!l && l.action === action;
   const b = getBindings()[action];
-  const has = BigInt(b.mask || "0") !== 0n;
+  const has = safeMask(b.mask) !== 0n;
   const [confirm, setConfirm] = useState(false);
   useEffect(() => {
     if (!confirm) return;
@@ -63,17 +65,21 @@ function LearnButton({ action, hint }: { action: Action; hint: string }) {
       <ButtonItem
         layout="below"
         disabled={!!l && !mine}
-        description={mine ? "Hold the buttons together, then let go" : hint}
-        onClick={() =>
+        description={mine ? "Hold the buttons together, then let go (press again to cancel)" : hint}
+        onClick={() => {
+          if (mine) {
+            cancelLearning();
+            return;
+          }
           startLearning(action, (mask) =>
             toaster.toast({
               title: "Discordio",
-              body: mask ? `${LABEL[action][0].toUpperCase() + LABEL[action].slice(1)}: ${describe(mask)}` : "No controller input reached Discordio. See Diagnostics.",
+              body: mask ? `${LABEL[action][0].toUpperCase() + LABEL[action].slice(1)}: ${describe(mask)}` : "Keybind learning timed out (no buttons recorded).",
             })
-          )
-        }
+          );
+        }}
       >
-        {mine ? (l!.union ? `Got: ${describe(l!.union.toString())}` : "Waiting for buttons...") : "Set Keybind"}
+        {mine ? (l!.union ? `Got: ${describe(l!.union.toString())}` : "Waiting for buttons... (Cancel)") : "Set Keybind"}
       </ButtonItem>
     </PanelSectionRow>
   );
@@ -87,7 +93,7 @@ const MODES = [
 // In the Call section: a controller button for the microphone.
 export function PushToTalkButton() {
   const b = useShortcuts().mic;
-  const has = BigInt(b.mask || "0") !== 0n;
+  const has = safeMask(b.mask) !== 0n;
   return (
     <>
       <PanelSectionRow>
@@ -121,7 +127,7 @@ export function CallShortcutsPanel() {
         </div>
       </PanelSectionRow>
       {(["answer", "decline"] as const).map((a) => {
-        const has = BigInt(s[a].mask || "0") !== 0n;
+        const has = safeMask(s[a].mask) !== 0n;
         return (
           <div key={a}>
             <PanelSectionRow>

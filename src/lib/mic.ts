@@ -10,8 +10,32 @@ import { note } from "./diag";
 // carrying the audio. Non-trickle: wait for ICE gathering, then send one answer.
 
 let pc: RTCPeerConnection | null = null;
+let currentStream: MediaStream | null = null;
+let offerGen = 0;
 
 export const micConnection = () => pc;
+
+function stopStream(s: MediaStream | null) {
+  if (!s) return;
+  try {
+    s.getTracks().forEach((t) => t.stop());
+  } catch (_) {}
+}
+
+function closeConnection() {
+  if (pc) {
+    try {
+      pc.getSenders().forEach((s) => s.track?.stop());
+    } catch (_) {}
+    try {
+      pc.close();
+    } catch (_) {}
+    pc = null;
+  }
+  stopStream(currentStream);
+  currentStream = null;
+  setMicConnection(null);
+}
 
 const iceDone = (p: RTCPeerConnection) =>
   new Promise<void>((resolve) => {
@@ -36,32 +60,43 @@ const deviceName = async () => {
 };
 
 async function answer(offer: { id: number; sdp: string }) {
+  const myGen = ++offerGen;
+  let stream: MediaStream | null = null;
   try {
-    if (pc) {
-      try {
-        pc.close();
-      } catch (_) {}
-    }
+    closeConnection();
     const p = new RTCPeerConnection({ iceServers: [] });
     pc = p;
     setMicConnection(p);
     p.onconnectionstatechange = () => {
+      if (p !== pc) return;
       call("mic_report", p.connectionState, "").catch(() => {});
       note("Microphone bridge", p.connectionState !== "failed", p.connectionState);
     };
-    let stream: MediaStream;
     try {
       stream = await openMic();
     } catch (e) {
+      if (myGen !== offerGen) return;
       note("Saved microphone unavailable, using default", false, String(e));
       stream = await openMic("default");
     }
-    stream.getTracks().forEach((t) => p.addTrack(t, stream));
+    if (myGen !== offerGen || pc !== p) {
+      stopStream(stream);
+      return;
+    }
+    currentStream = stream;
+    stream.getTracks().forEach((t) => p.addTrack(t, stream!));
     await p.setRemoteDescription({ type: "offer", sdp: offer.sdp });
+    if (myGen !== offerGen || pc !== p) return;
     await p.setLocalDescription(await p.createAnswer());
     await iceDone(p);
+    if (myGen !== offerGen || pc !== p) return;
     await call("mic_answer", { id: offer.id, sdp: p.localDescription!.sdp, device: await deviceName() });
   } catch (e) {
+    if (myGen !== offerGen) {
+      stopStream(stream);
+      return;
+    }
+    closeConnection();
     const msg = e instanceof Error ? e.message : String(e);
     note("Microphone bridge", false, msg);
     await call("mic_answer", { id: offer.id, error: `Steam couldn't open the microphone: ${msg}` }).catch(() => {});
@@ -74,12 +109,9 @@ export function startMicBridge() {
   };
   addEventListener("mic", listener);
   return () => {
+    offerGen++;
     removeEventListener("mic", listener);
-    try {
-      pc?.close();
-    } catch (_) {}
-    pc = null;
-    setMicConnection(null);
+    closeConnection();
   };
 }
 

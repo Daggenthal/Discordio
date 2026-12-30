@@ -1,6 +1,6 @@
 import { addEventListener, call, removeEventListener } from "@decky/api";
 import { ButtonItem, PanelSectionRow, SliderField } from "@decky/ui";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { on } from "../lib/events";
 import { stopWatching } from "../lib/watch";
 import { ChoiceSlider } from "./ChoiceSlider";
@@ -20,20 +20,28 @@ export function PipControls() {
   const [pip, setPip] = useState<Pip>({ on: false });
   // What you just set, until the next poll confirms it.
   const [volOverride, setVolOverride] = useState<number | null>(null);
+  const volTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const setVol = (v: number) => {
     setVolOverride(v);
-    setTimeout(() => setVolOverride(null), 3000);
+    if (volTimer.current !== null) clearTimeout(volTimer.current);
+    volTimer.current = setTimeout(() => {
+      volTimer.current = null;
+      setVolOverride(null);
+    }, 3000);
   };
   const [look, setLook] = useState<{ position: string; size: number | string; fps: number } | null>(null);
   useEffect(() => {
-    const load = () => call<[], Pip>("get_pip").then(setPip).catch(() => {});
+    let alive = true;
+    const load = () => call<[], Pip>("get_pip").then((p) => alive && setPip(p)).catch(() => {});
     load();
     const t = setInterval(load, 2000);
     const off = on("pip-changed", load);
     const onEvt = () => load();
     addEventListener("pip", onEvt);
-    call<[], any>("set_pip_look").then(setLook).catch(() => {});
+    call<[], any>("set_pip_look").then((l) => alive && setLook(l)).catch(() => {});
     return () => {
+      alive = false;
+      if (volTimer.current !== null) clearTimeout(volTimer.current);
       clearInterval(t);
       off();
       removeEventListener("pip", onEvt);

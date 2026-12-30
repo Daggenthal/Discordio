@@ -39,9 +39,9 @@ cmd_install() {
         sudo mv "$PLUGINS/Deckcord" "$backup"
     fi
 
-    local tmp
-    tmp="$(mktemp -d)"
-    trap 'rm -rf "$tmp"' EXIT
+    INSTALL_TMP="$(mktemp -d)"
+    trap 'rm -rf "${INSTALL_TMP:-}"' EXIT
+    local tmp="$INSTALL_TMP"
     unzip -q "$zip" -d "$tmp"
 
     # Accept both zip layouts: Discordio/<files> or <files> at the top level.

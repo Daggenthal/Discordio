@@ -9,21 +9,34 @@ import { beginRestore, fire, on } from "./events";
 // place of that list only, so going back leaves you in that list.
 export type ProfileTarget = { userId: string | null; key: string | null; where: "me" | "friends" | "call" };
 let target: ProfileTarget | null = null;
+let restoreTimer: ReturnType<typeof setTimeout> | null = null;
+let restoreGen = 0;
+
+function cancelRestore() {
+  restoreGen++;
+  if (restoreTimer !== null) {
+    clearTimeout(restoreTimer);
+    restoreTimer = null;
+  }
+}
+
 export const profileTarget = () => target;
 export function openProfile(userId: string | null, key: string | null = null, where: "me" | "friends" | "call" = "me") {
+  cancelRestore();
   target = { userId, key, where };
   fire("profile-changed");
 }
 export function closeProfile() {
+  cancelRestore();
   const key = target?.key;
   const where = target?.where;
   target = null;
   if (where === "me") beginRestore();
   fire("profile-changed");
   if (!key) return;
-  // The menu is rebuilt and lists (like friends) load again, and Steam may
-  // put the cursor back at the top after we've moved it: keep putting it on
-  // the button (or, failing that, its section) for a moment.
+  // Wait for the menu to rebuild, place focus on the button once, and stop
+  // immediately so we never fight the user's subsequent D-pad navigation.
+  const myGen = restoreGen;
   const started = Date.now();
   const find = (): HTMLElement | null => {
     const el = document.querySelector<HTMLElement>(`[data-dio-key="${key}"]`) ||
@@ -31,20 +44,26 @@ export function closeProfile() {
     if (!el) return null;
     return el.matches("button, .DialogButton, [tabindex]") ? el : el.querySelector<HTMLElement>("button, .DialogButton, [tabindex]") || el;
   };
-  let placedAt = 0;
+  let placed = false;
   const tick = () => {
+    if (myGen !== restoreGen || target !== null) return;
     try {
       const el = find();
-      if (el && !el.contains(document.activeElement)) {
-        el.focus();
-        el.scrollIntoView({ block: "center" });
-        if (!placedAt) placedAt = Date.now();
-      } else if (el && !placedAt) placedAt = Date.now();
+      if (el) {
+        if (!el.contains(document.activeElement)) {
+          el.focus();
+          el.scrollIntoView({ block: "center" });
+        }
+        if (placed) return;
+        placed = true;
+        // One short re-check in case Steam snaps focus back on the next frame.
+        restoreTimer = setTimeout(tick, 220);
+        return;
+      }
     } catch (_) {}
-    const now = Date.now();
-    if ((placedAt && now - placedAt < 1500) || (!placedAt && now - started < 4000)) setTimeout(tick, 120);
+    if (Date.now() - started < 3000) restoreTimer = setTimeout(tick, 120);
   };
-  setTimeout(tick, 100);
+  restoreTimer = setTimeout(tick, 100);
 }
 export function useProfileTarget() {
   const [t, setT] = useState(target);

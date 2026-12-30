@@ -75,9 +75,25 @@ async function reopenLive(id: string) {
   const stream = await openMic(id);
   const track = stream.getAudioTracks()[0];
   const sender = pc.getSenders().find((s) => s.track?.kind === "audio" || (!s.track && track));
-  if (!sender) return;
+  if (!sender || !track || (pc.connectionState as string) === "closed") {
+    stream.getTracks().forEach((t) => {
+      try {
+        t.stop();
+      } catch (_) {}
+    });
+    return;
+  }
   const old = sender.track;
-  await sender.replaceTrack(track);
+  try {
+    await sender.replaceTrack(track);
+  } catch (e) {
+    stream.getTracks().forEach((t) => {
+      try {
+        t.stop();
+      } catch (_) {}
+    });
+    throw e;
+  }
   try {
     old?.stop();
   } catch (_) {}

@@ -58,7 +58,13 @@ export const applyBounds = () => {
 export const showDiscord = (visible: boolean) => {
   const tab = (window as any).DISCORDIO_VIEW || (window as any).DISCORD_TAB;
   if (!tab?.m_browserView) return false;
-  if (visible) applyBounds();
+  if (visible) {
+    (window as any).__DISCORDIO_STEALTH = false;
+    (window as any).__DISCORDIO_VISIBLE = true;
+    applyBounds();
+  } else {
+    (window as any).__DISCORDIO_VISIBLE = false;
+  }
   try {
     tab.m_browserView.SetVisible(visible);
     tab.m_browserView.SetFocus(visible);

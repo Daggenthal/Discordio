@@ -159,7 +159,13 @@ export function GoLivePanel({ inCall }: { inCall?: boolean } = {}) {
         setStatus({ text: msg, error: true });
         toaster.toast({ title: "Discordio", body: msg });
       } else {
-        setStatus({ text: live ? "Stream stopped" : `Live (started via ${res?.method ?? "Discord"})` });
+        setStatus({
+          text: live
+            ? "Stream stopped"
+            : res?.warning
+              ? `Live (${res.warning})`
+              : `Live (started via ${res?.method ?? "Discord"})`,
+        });
       }
     } catch (e) {
       setStatus({ text: String(e), error: true });
@@ -228,35 +234,55 @@ export function StreamPreview() {
   const [url, setUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState<string | null>(null);
-  const [tick, setTick] = useState(0);
 
   useEffect(() => {
     let alive = true;
-    const timeout = new Promise<{ error: string }>((r) =>
-      setTimeout(() => r({ error: "the capture helper didn't answer within 12s" }), 12000)
-    );
-    Promise.race([call<[], { image?: string; error?: string; pending?: string }>("get_stream_preview"), timeout])
-      .then((res: { image?: string; error?: string; pending?: string }) => {
-        if (!alive) return;
-        if (res?.image) {
-          setUrl(res.image);
-          setError(null);
-          setPending(null);
-        } else if (res?.pending) {
-          setPending(res.pending);
-          setError(null);
-        } else {
-          setError(res?.error || "no image");
-          setPending(null);
-        }
-      })
-      .catch((e) => alive && setError(String(e)));
-    const t = setTimeout(() => alive && setTick((n) => n + 1), 4000);
+    let nextTimer: ReturnType<typeof setTimeout> | null = null;
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const poll = () => {
+      if (!alive) return;
+      const timeout = new Promise<{ error: string }>((r) => {
+        timeoutTimer = setTimeout(() => r({ error: "the capture helper didn't answer within 12s" }), 12000);
+      });
+      Promise.race([call<[], { image?: string; error?: string; pending?: string }>("get_stream_preview"), timeout])
+        .then((res: { image?: string; error?: string; pending?: string }) => {
+          if (timeoutTimer !== null) {
+            clearTimeout(timeoutTimer);
+            timeoutTimer = null;
+          }
+          if (!alive) return;
+          if (res?.image) {
+            setUrl(res.image);
+            setError(null);
+            setPending(null);
+          } else if (res?.pending) {
+            setPending(res.pending);
+            setError(null);
+          } else {
+            setError(res?.error || "no image");
+            setPending(null);
+          }
+        })
+        .catch((e) => {
+          if (timeoutTimer !== null) {
+            clearTimeout(timeoutTimer);
+            timeoutTimer = null;
+          }
+          if (alive) setError(String(e));
+        })
+        .finally(() => {
+          if (alive) nextTimer = setTimeout(poll, 4000);
+        });
+    };
+
+    poll();
     return () => {
       alive = false;
-      clearTimeout(t);
+      if (nextTimer !== null) clearTimeout(nextTimer);
+      if (timeoutTimer !== null) clearTimeout(timeoutTimer);
     };
-  }, [tick]);
+  }, []);
 
   return (
     <PanelSectionRow>

@@ -114,7 +114,7 @@ export function MessagesPanel() {
     };
   }, []);
 
-  if (open) return <ConversationView conv={open} focusMessage={restored?.conv === open ? restored.messageId : undefined} onBack={() => { setOpen(null); load(); }} />;
+  if (open) return <ConversationView key={open.channel_id} conv={open} focusMessage={restored?.conv === open ? restored.messageId : undefined} onBack={() => { setOpen(null); load(); }} />;
 
   if (!convs) return <Hint>Loading...</Hint>;
   if (convs.length === 0) return <Hint>No new messages. DMs and mentions show up here and as popups over your game.</Hint>;
@@ -235,9 +235,11 @@ function ConversationView({ conv, onBack, focusMessage }: { conv: Conversation; 
   }, [conv.channel_id]);
 
   const lastAcked = useRef<string | null>(null);
+  const aliveRef = useRef(true);
   const load = () =>
     call<[string], History>("get_history", conv.channel_id)
       .then((h) => {
+        if (!aliveRef.current) return;
         setHistory(h);
         // Reading it here counts as reading it in Discord.
         const last = h?.messages?.[h.messages.length - 1]?.id;
@@ -246,9 +248,10 @@ function ConversationView({ conv, onBack, focusMessage }: { conv: Conversation; 
           call("mark_read", [conv.channel_id], null).catch(() => {});
         }
       })
-      .catch((e) => setHistory({ channel_id: conv.channel_id, label: conv.label, messages: [], error: String(e) }));
+      .catch((e) => aliveRef.current && setHistory({ channel_id: conv.channel_id, label: conv.label, messages: [], error: String(e) }));
 
   useEffect(() => {
+    aliveRef.current = true;
     load();
     const onMsg = (m: any) => m?.channel_id === conv.channel_id && load();
     addEventListener("message", onMsg);
@@ -257,6 +260,7 @@ function ConversationView({ conv, onBack, focusMessage }: { conv: Conversation; 
     // (your own, and replies in a server channel that don't mention you).
     const t = setInterval(load, 2000);
     return () => {
+      aliveRef.current = false;
       clearInterval(t);
       removeEventListener("message", onMsg);
     };
@@ -320,7 +324,7 @@ function ConversationView({ conv, onBack, focusMessage }: { conv: Conversation; 
       </PanelSectionRow>
       {!history && <Hint>Loading messages...</Hint>}
       {history?.error && <Hint error>{history.error}</Hint>}
-      {history?.messages.slice(-20).map((m) => (
+      {(history?.messages ?? []).slice(-20).map((m) => (
         <MessageRow
           key={m.id}
           conv={conv}

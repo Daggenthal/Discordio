@@ -2,7 +2,7 @@ import { call, toaster } from "@decky/api";
 import { ButtonItem, DialogButton, Focusable, PanelSection, PanelSectionRow, TextField, ToggleField } from "@decky/ui";
 import { FaComment, FaPhone } from "react-icons/fa";
 import { openChannelConversation, openConversationWith } from "./MessagesPanel";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ColorButton } from "./ColorButton";
 import { Avatar, MemberRow, Member } from "./VoiceChatViews";
 import { fire, remember, restored } from "../lib/events";
@@ -10,7 +10,7 @@ import { watchInOverlay, watchStream } from "../lib/watch";
 import { Favorite, isFavorite, toggleFavorite, useFavorites } from "../lib/favorites";
 import { FaEye, FaSignInAlt, FaStar } from "react-icons/fa";
 import { FriendRequests } from "./FriendRequests";
-import { serverAlias } from "../lib/privacyNames";
+import { serverAlias, voiceChannelAlias } from "../lib/privacyNames";
 import { useUiSettings } from "../lib/settings";
 import { openProfile, useProfileTarget } from "../lib/profile";
 import { ProfilePanel } from "./ProfileView";
@@ -69,17 +69,22 @@ function TextChannels({ guildId, guildName }: { guildId: string; guildName: stri
   const [error, setError] = useState<string | null>(null);
   const [actionsFor, setActionsFor] = useState<string | null>(null);
   const mutes = usePopupMutes();
-  const load = () =>
+  const load = (isAlive: () => boolean = () => true) =>
     query<TextChannel[]>("text_channels", guildId).then(({ data, error }) => {
+      if (!isAlive()) return;
       setError(error);
       if (Array.isArray(data)) setChannels(data);
     });
   useEffect(() => {
     if (!open) return;
-    load();
-    const t = setInterval(load, 5000);
-    return () => clearInterval(t);
-  }, [open]);
+    let alive = true;
+    load(() => alive);
+    const t = setInterval(() => load(() => alive), 5000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, [open, guildId]);
   return (
     <>
       <PanelSectionRow>
@@ -340,7 +345,14 @@ export function FriendsPanel() {
       clearInterval(t);
     };
   }, []);
-  useEffect(() => setShown(PAGE), [search, showOffline]);
+  const firstFilter = useRef(true);
+  useEffect(() => {
+    if (firstFilter.current) {
+      firstFilter.current = false;
+      return;
+    }
+    setShown(PAGE);
+  }, [search, showOffline]);
 
   if (!friends) {
     return (
@@ -534,7 +546,7 @@ export function FavoritesPanel() {
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                   <FaStar color="#f0b232" />
                   <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {f.name} <span style={{ opacity: 0.6, fontSize: 11 }}>· {ui.hideUsernames ? serverAlias(f.guild ?? "") : f.guild}</span>
+                    {ui.hideUsernames ? voiceChannelAlias(f.name) : f.name} <span style={{ opacity: 0.6, fontSize: 11 }}>· {ui.hideUsernames ? serverAlias(f.guild ?? "") : f.guild}</span>
                   </span>
                 </span>
               }

@@ -29,7 +29,9 @@ export function AudioDevicesPanel() {
 
   const load = () => {
     listMics().then(setMics).catch(() => setMics([]));
-    call<[], Outputs>("get_audio_outputs").then(setOuts).catch(() => {});
+    call<[], Outputs>("get_audio_outputs")
+      .then(setOuts)
+      .catch((e) => setOuts({ outputs: [], output: "", error: String(e) }));
   };
   useEffect(load, []);
 

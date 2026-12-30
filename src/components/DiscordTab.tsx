@@ -67,30 +67,33 @@ export const DiscordTab = () => {
   }, []);
 
   useLayoutEffect(() => {
+    let alive = true;
     // Show right away, then re-assert for a moment: Steam's route transition
     // can hide the view again on the first frames, which is why the first
     // press of "Open Discord" sometimes did nothing.
     shown.current = showDiscord(true);
     const timers = [50, 200, 500, 1000].map((ms) =>
       setTimeout(() => {
-        if (showDiscord(true)) shown.current = true;
+        if (alive && showDiscord(true)) shown.current = true;
       }, ms)
     );
 
     const check = setTimeout(() => {
-      if (shown.current) return;
+      if (!alive || shown.current) return;
       call<[], any>("get_state")
         .then((state) => {
+          if (!alive) return;
           toaster.toast({
             title: "Discordio",
             body: state?.loaded ? "Could not show Discord, try Restart Discord tab in Diagnostics" : `Not ready yet: ${state?.stage ?? "starting"}`,
           });
           Router.Navigate("/library/home");
         })
-        .catch(() => Router.Navigate("/library/home"));
+        .catch(() => alive && Router.Navigate("/library/home"));
     }, 1200);
 
     return () => {
+      alive = false;
       timers.forEach(clearTimeout);
       clearTimeout(check);
       showDiscord(false);

@@ -4,22 +4,35 @@ import { useEffect, useState } from "react";
 
 type Badge = { id: string; description: string; icon: string | null };
 
-let cache: { at: number; badges: Badge[]; facts: string[] } | null = null;
+let cache: { userId?: string; at: number; badges: Badge[]; facts: string[] } | null = null;
 
 // Your Discord profile badges. Moving onto one shows what it is.
 export function Badges({ userId }: { userId?: string }) {
-  const [badges, setBadges] = useState<Badge[] | null>(cache?.badges ?? null);
+  const [badges, setBadges] = useState<Badge[] | null>(() => (cache && cache.userId === userId ? cache.badges : null));
   const [focused, setFocused] = useState<Badge | null>(null);
 
   useEffect(() => {
-    if (cache && Date.now() - cache.at < 10 * 60_000) return;
+    let alive = true;
+    if (cache && cache.userId === userId && Date.now() - cache.at < 10 * 60_000) {
+      setBadges(cache.badges);
+      return;
+    }
+    setBadges(null);
     call<[], { badges?: Badge[]; facts?: string[]; error?: string }>("get_badges")
       .then((r) => {
+        if (!alive) return;
+        if (r?.error) {
+          setBadges([]);
+          return;
+        }
         const list = r?.badges ?? [];
-        cache = { at: Date.now(), badges: list, facts: r?.facts ?? [] };
+        cache = { userId, at: Date.now(), badges: list, facts: r?.facts ?? [] };
         setBadges(list);
       })
-      .catch(() => setBadges([]));
+      .catch(() => alive && setBadges([]));
+    return () => {
+      alive = false;
+    };
   }, [userId]);
 
   if (!badges?.length) return null;

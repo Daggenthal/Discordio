@@ -18,10 +18,15 @@ const cache = new Map<string, { at: number; p: Promise<EmojiList> }>();
 function loadEmojis(channelId: string) {
   const hit = cache.get(channelId);
   if (hit && Date.now() - hit.at < 5 * 60_000) return hit.p;
-  const p = call<[string], EmojiList>("get_emojis", channelId).then((r) => {
-    if (!r || r.error) cache.delete(channelId);
-    return r;
-  });
+  const p = call<[string], EmojiList>("get_emojis", channelId)
+    .then((r) => {
+      if (!r || r.error) cache.delete(channelId);
+      return r;
+    })
+    .catch((err) => {
+      cache.delete(channelId);
+      throw err;
+    });
   cache.set(channelId, { at: Date.now(), p });
   return p;
 }

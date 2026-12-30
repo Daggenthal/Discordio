@@ -27,25 +27,32 @@ export function useDeckcordState() {
   return state;
 }
 
-const waitForFlag = (flag: "loaded" | "logged_in") =>
-  new Promise<boolean>((resolve) => {
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      removeEventListener("state", listener);
-      resolve(true);
-    };
-    const listener = (s: any) => {
-      if (s?.[flag]) finish();
+const createWait = (flag: "loaded" | "logged_in") => {
+  let done = false;
+  let resolveFn!: (v: boolean) => void;
+  let listener: ((s: any) => void) | null = null;
+  const finish = (value: boolean) => {
+    if (done) return;
+    done = true;
+    if (listener) removeEventListener("state", listener);
+    resolveFn(value);
+  };
+  const promise = new Promise<boolean>((resolve) => {
+    resolveFn = resolve;
+    listener = (s: any) => {
+      if (s?.[flag]) finish(true);
     };
     addEventListener("state", listener);
     call("get_state")
       .then((s: any) => {
-        if (s?.[flag]) finish();
+        if (s?.[flag]) finish(true);
       })
       .catch(() => {});
   });
+  return { promise, cancel: () => finish(false) };
+};
 
-export const isLoaded = () => waitForFlag("loaded");
-export const isLoggedIn = () => waitForFlag("logged_in");
+export const waitLoaded = () => createWait("loaded");
+export const waitLoggedIn = () => createWait("logged_in");
+export const isLoaded = () => waitLoaded().promise;
+export const isLoggedIn = () => waitLoggedIn().promise;

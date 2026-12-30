@@ -8,11 +8,13 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-plugin:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -41,19 +43,20 @@ jobs:
           pnpm i --frozen-lockfile
           pnpm run build
 
-      - name: Check Python and injected JS
+      - name: Check Python, unit tests, and injected JS
         run: |
           python3 -m py_compile main.py defaults/*.py defaults/discordio/*.py
+          python3 -m unittest discover -s tests -p "test_*.py" -v
           for f in defaults/page/*.js defaults/overlay_web.js; do node --check "$f"; done
           # Load the page scripts with stand-in browser parts: a mistake that
           # stops them at startup would leave Discordio stuck on "Starting Discord".
-          node scripts/check-page-scripts.cjs defaults/page/bridge.js defaults/page/media.js
+          node scripts/check-page-scripts.cjs defaults/page/bridge.js defaults/page/media.js defaults/page/mic.js defaults/page/capture.js defaults/page/nav.js
 
       - name: Download Decky Plugin CLI
         run: |
-          mkdir $(pwd)/cli
-          curl -L -o $(pwd)/cli/decky "https://github.com/SteamDeckHomebrew/cli/releases/latest/download/decky-linux-x86_64"
-          chmod +x $(pwd)/cli/decky
+          mkdir -p "$(pwd)/cli"
+          curl -fsSL -o "$(pwd)/cli/decky" "https://github.com/SteamDeckHomebrew/cli/releases/latest/download/decky-linux-x86_64"
+          chmod +x "$(pwd)/cli/decky"
 
       # The Decky CLI also builds backend/ in Docker, which bundles the
       # GStreamer libraries Go Live needs into bin/.

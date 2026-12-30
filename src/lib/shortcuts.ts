@@ -90,8 +90,19 @@ const save = () => {
 
 export const getBindings = () => bindings;
 
+export const safeMask = (mask: any): bigint => {
+  try {
+    if (typeof mask === "bigint") return mask;
+    const s = String(mask ?? "0").trim();
+    if (/^\d+$/.test(s)) return BigInt(s);
+  } catch (_) {}
+  return 0n;
+};
+
 const toBig = (n: any) => {
   try {
+    if (typeof n === "bigint") return n;
+    if (typeof n === "string" && /^-?\d+$/.test(n.trim())) return BigInt(n.trim());
     return BigInt(Math.trunc(Number(n) || 0));
   } catch (_) {
     return 0n;
@@ -105,7 +116,7 @@ function pressedOf(c: any) {
 }
 
 export function describe(mask: string) {
-  const m = BigInt(mask || "0");
+  const m = safeMask(mask);
   if (!m) return "not set";
   const parts: string[] = [];
   // Hold-type buttons first, so it reads "Options/Start + R2".
@@ -121,8 +132,8 @@ export function describe(mask: string) {
 
 // What a ringing-call notification tells you to press.
 export function callHint() {
-  const a = bindings.answer.enabled && BigInt(bindings.answer.mask) ? `${describe(bindings.answer.mask)} to answer` : "";
-  const d = bindings.decline.enabled && BigInt(bindings.decline.mask) ? `${describe(bindings.decline.mask)} to decline` : "";
+  const a = bindings.answer.enabled && safeMask(bindings.answer.mask) ? `${describe(bindings.answer.mask)} to answer` : "";
+  const d = bindings.decline.enabled && safeMask(bindings.decline.mask) ? `${describe(bindings.decline.mask)} to decline` : "";
   return [a, d].filter(Boolean).join(" · ") || "Answer or decline in Discordio (Quick Access Menu)";
 }
 
@@ -130,7 +141,9 @@ export function callHint() {
 let unregister: (() => void) | undefined;
 let pttHeld = false;
 let ringing: string | null = null; // channel of a call ringing us
+let callBusy = false;
 let learn: { action: Action; union: bigint; armed: boolean; done: (mask: bigint) => void } | null = null;
+let learnTimer: ReturnType<typeof setTimeout> | null = null;
 let lastEvent = 0;
 const listeners = new Set<() => void>();
 const changed = () => listeners.forEach((fn) => fn());
@@ -148,16 +161,19 @@ export function setRinging(channelId: string | null) {
 
 async function callAction(what: "answer_call" | "decline_call") {
   const cid = ringing;
-  if (!cid) return;
-  ringing = null; // one press, one action
+  if (!cid || callBusy) return;
+  callBusy = true;
   try {
     const res: any = await call(what, cid);
+    if (!res?.error && ringing === cid) ringing = null;
     toaster.toast({
       title: "Discordio",
       body: res?.error ? `Couldn't ${what === "answer_call" ? "answer" : "decline"}: ${res.error}` : what === "answer_call" ? "Call answered" : "Call declined",
     });
   } catch (e) {
     toaster.toast({ title: "Discordio", body: String(e) });
+  } finally {
+    callBusy = false;
   }
 }
 
@@ -172,7 +188,7 @@ function once(key: string) {
 }
 
 function edge(now: bigint, before: bigint, mask: string) {
-  const want = BigInt(mask || "0");
+  const want = safeMask(mask);
   if (!want) return 0;
   const isDown = (now & want) === want;
   const wasDown = (before & want) === want;
@@ -202,6 +218,10 @@ function processMask(device: string, now: bigint) {
       if (now === 0n && learn.union) {
         const l = learn;
         learn = null;
+        if (learnTimer !== null) {
+          clearTimeout(learnTimer);
+          learnTimer = null;
+        }
         l.done(l.union);
       }
       changed();
@@ -233,7 +253,7 @@ function processMask(device: string, now: bigint) {
 }
 
 function anyEnabled() {
-  return (bindings.mic.enabled && BigInt(bindings.mic.mask) !== 0n) || bindings.answer.enabled || bindings.decline.enabled;
+  return (bindings.mic.enabled && safeMask(bindings.mic.mask) !== 0n) || bindings.answer.enabled || bindings.decline.enabled;
 }
 
 const onPad = (d: any) => {
@@ -307,45 +327,69 @@ export function reset(action: Action) {
 }
 
 export function startLearning(action: Action, done: (mask: string | null) => void) {
+  if (learnTimer !== null) {
+    clearTimeout(learnTimer);
+    learnTimer = null;
+  }
   ensureListening();
   const startedAt = Date.now();
-  learn = {
+  const session = {
     action,
     union: 0n,
     // Ready at once unless a button (the A that opened this) is still held.
     armed: [...prevByDevice.values()].every((m) => m === 0n),
-    done: (mask) => {
+    done: (mask: bigint) => {
       update(action, { mask: mask.toString(), enabled: true });
       done(mask.toString());
     },
   };
+  learn = session;
   changed();
-  setTimeout(() => {
-    if (learn && learn.action === action && lastEvent < startedAt) {
-      learn = null;
-      stopIfIdle();
-      note("Controller shortcuts", false, "no controller state updates arrived while learning");
-      done(null);
-      changed();
-    }
-  }, 8000);
+  learnTimer = setTimeout(() => {
+    learnTimer = null;
+    if (learn !== session) return;
+    const noInput = lastEvent < startedAt;
+    learn = null;
+    stopIfIdle();
+    if (noInput) note("Controller shortcuts", false, "no controller state updates arrived while learning");
+    done(null);
+    changed();
+  }, 10000);
 }
 
 export function cancelLearning() {
+  if (learnTimer !== null) {
+    clearTimeout(learnTimer);
+    learnTimer = null;
+  }
   learn = null;
   stopIfIdle();
   changed();
 }
 
+export function syncPttMode() {
+  if (bindings.mic.enabled && bindings.mic.mode === "ptt" && safeMask(bindings.mic.mask) !== 0n) {
+    call("enable_ptt", true).catch(() => {});
+  }
+}
+
 // Called once when the plugin loads.
 export function startShortcuts() {
   if (anyEnabled()) ensureListening();
-  if (bindings.mic.enabled && bindings.mic.mode === "ptt") call("enable_ptt", true).catch(() => {});
+  syncPttMode();
   call("set_call_hint", callHint()).catch(() => {});
 }
 
 export function stopShortcuts() {
+  if (learnTimer !== null) {
+    clearTimeout(learnTimer);
+    learnTimer = null;
+  }
   learn = null;
+  if (pttHeld) {
+    pttHeld = false;
+    call("set_ptt", false).catch(() => {});
+  }
   if (unregister) {
     try {
       unregister();

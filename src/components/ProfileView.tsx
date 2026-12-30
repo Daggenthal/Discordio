@@ -53,26 +53,30 @@ export function ProfilePanel({ userId, inline }: { userId: string | null; inline
   const backRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    let alive = true;
+    let t1: ReturnType<typeof setTimeout> | null = null;
+    let t2: ReturnType<typeof setTimeout> | null = null;
     setP(null);
-    call<[string | null], Profile>("get_profile", userId)
-      .then((r) => {
-        setP(r);
-        setTimeout(() => {
-          try {
-            backRef.current?.parentElement?.querySelector<HTMLElement>("[tabindex], button, .DialogButton")?.focus();
-            backRef.current?.scrollIntoView({ block: "start" });
-          } catch (_) {}
-        }, 120);
-      })
-      .catch((e) => setP({ error: String(e) } as any));
-    setTimeout(() => {
+    const focusTop = () => {
+      if (!alive) return;
       try {
-        // Start at the top of the card, on its first selectable part.
-        const root = backRef.current?.parentElement;
-        root?.querySelector<HTMLElement>("[tabindex], button, .DialogButton")?.focus();
+        backRef.current?.parentElement?.querySelector<HTMLElement>("[tabindex], button, .DialogButton")?.focus();
         backRef.current?.scrollIntoView({ block: "start" });
       } catch (_) {}
-    }, 120);
+    };
+    call<[string | null], Profile>("get_profile", userId)
+      .then((r) => {
+        if (!alive) return;
+        setP(r);
+        t2 = setTimeout(focusTop, 120);
+      })
+      .catch((e) => alive && setP({ error: String(e) } as any));
+    t1 = setTimeout(focusTop, 120);
+    return () => {
+      alive = false;
+      if (t1 !== null) clearTimeout(t1);
+      if (t2 !== null) clearTimeout(t2);
+    };
   }, [userId]);
 
   const [c1, c2] = p?.theme ?? ["#2b2d31", "#2b2d31"];
@@ -102,6 +106,7 @@ export function ProfilePanel({ userId, inline }: { userId: string | null; inline
     >
     <Wrap inline={!!inline} title={p?.me ? "Your Profile" : "Profile"}>
       <div ref={backRef} style={{ height: 8 }} />
+      {(!p || p.error) && back}
       {!p && <PanelSectionRow><div style={{ fontSize: 12, opacity: 0.7 }}>Loading profile...</div></PanelSectionRow>}
       {p?.error && <PanelSectionRow><div style={{ fontSize: 12, color: "#ff6b6b" }}>Couldn't load the profile: {p.error}</div></PanelSectionRow>}
       {p && !p.error && (

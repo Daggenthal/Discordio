@@ -13,12 +13,13 @@ import { FaDiscord } from "react-icons/fa";
 
 import { patchMenu } from "./patches/menuPatch";
 import { DiscordTab } from "./components/DiscordTab";
-import { useDeckcordState, isLoaded, isLoggedIn } from "./hooks/useDeckcordState";
+import { useDeckcordState, waitLoaded, waitLoggedIn } from "./hooks/useDeckcordState";
 
 import { MuteButton } from "./components/buttons/MuteButton";
 import { DeafenButton } from "./components/buttons/DeafenButton";
 import { DisconnectButton } from "./components/buttons/DisconnectButton";
 import { PushToTalkButton, CallShortcutsPanel, cleanupPtt, startMicShortcut } from "./components/buttons/PushToTalk";
+import { syncPttMode } from "./lib/shortcuts";
 import { VoiceChannelView } from "./components/VoiceChatViews";
 import { ServersPanel, FriendsPanel, FavoritesPanel } from "./components/BrowsePanels";
 import { UpdatePanel } from "./components/UpdatePanel";
@@ -315,7 +316,10 @@ const Content = () => {
   // Unread count on the Messages button.
   const [unread, setUnread] = useState(0);
   useEffect(() => {
-    if (!ready) return;
+    if (!ready) {
+      setUnread(0);
+      return;
+    }
     const load = () => call<[], number>("get_unread_total").then((n) => setUnread(Number(n) || 0)).catch(() => {});
     load();
     const t = setInterval(load, 6000);
@@ -489,11 +493,14 @@ export default definePlugin(() => {
   let settingsChangeUnregister: any;
   let lastDisplayIsExternal: boolean | undefined;
   let disposed = false;
+  const loadedWait = waitLoaded();
+  let loggedInWait: ReturnType<typeof waitLoggedIn> | null = null;
   (async () => {
-    await isLoaded();
-    if (disposed) return;
+    const loaded = await loadedWait.promise;
+    if (disposed || !loaded) return;
     note("Backend loaded Discord", true);
     applyBounds();
+    syncPttMode();
     settingsChangeUnregister = safe("Display change hook", () =>
       SteamClient.Settings.RegisterForSettingsChanges(async (settings: any) => {
         if (settings?.bDisplayIsExternal !== lastDisplayIsExternal) {
@@ -502,8 +509,10 @@ export default definePlugin(() => {
         }
       })?.unregister
     );
-    await isLoggedIn();
-    if (disposed) return;
+    loggedInWait = waitLoggedIn();
+    const loggedIn = await loggedInWait.promise;
+    if (disposed || !loggedIn) return;
+    syncPttMode();
     setPlaying();
   })();
 
@@ -514,6 +523,8 @@ export default definePlugin(() => {
     icon: <FaDiscord />,
     onDismount() {
       disposed = true;
+      loadedWait.cancel();
+      loggedInWait?.cancel();
       removeEventListener("message", notificationListener);
       for (const fn of [unpatchMenu, appLifetimeUnregister, settingsChangeUnregister, cleanupPtt, stopMic, stopCallNotifications, stopCaptchaNotifications, stopLoginHandoff, stopWatchNotices]) {
         try {
@@ -527,6 +538,6 @@ export default definePlugin(() => {
         } catch (_) {}
       } catch (_) {}
     },
-    alwaysRender: true,
+    alwaysRender: false,
   };
 });

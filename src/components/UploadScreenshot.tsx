@@ -69,15 +69,37 @@ function ShotTile({ sh, selected, onPick, children }: { sh: Shot; selected: bool
 export function ShotGrid({ selected, onPick }: { selected: string | null; onPick: (s: Shot) => void }) {
   const [shots, setShots] = useState<Shot[] | null>(null);
   const [total, setTotal] = useState(0);
-  const more = (offset: number) =>
-    call<[number, number], { items: Shot[]; total: number }>("list_screenshots", offset, 12).then((r) => {
-      setShots((old) => [...(offset ? old ?? [] : []), ...(r?.items ?? [])]);
-      setTotal(r?.total ?? 0);
-    });
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const more = (offset: number) => {
+    if (loading) return;
+    setLoading(true);
+    call<[number, number], { items: Shot[]; total: number; error?: string }>("list_screenshots", offset, 12)
+      .then((r) => {
+        if (r?.error) {
+          setError(r.error);
+          setShots((old) => old ?? []);
+          return;
+        }
+        setError(null);
+        setShots((old) => {
+          const base = offset ? old ?? [] : [];
+          const seen = new Set(base.map((x) => x.id));
+          return [...base, ...(r?.items ?? []).filter((x) => !seen.has(x.id))];
+        });
+        setTotal(r?.total ?? 0);
+      })
+      .catch((e) => {
+        setError(String(e));
+        setShots((old) => old ?? []);
+      })
+      .finally(() => setLoading(false));
+  };
   useEffect(() => {
     more(0);
   }, []);
   if (!shots) return <Hint>Loading screenshots...</Hint>;
+  if (error && shots.length === 0) return <Hint>Couldn't load screenshots: {error}</Hint>;
   if (shots.length === 0) return <Hint>No screenshots found. Press Steam + R1 in a game to take one.</Hint>;
   return (
     <>
@@ -100,8 +122,8 @@ export function ShotGrid({ selected, onPick }: { selected: string | null; onPick
       ))}
       {shots.length < total && (
         <PanelSectionRow>
-          <ButtonItem layout="below" onClick={() => more(shots.length)}>
-            Show more ({total - shots.length} left)
+          <ButtonItem layout="below" disabled={loading} onClick={() => more(shots.length)}>
+            {loading ? "Loading..." : `Show more (${total - shots.length} left)`}
           </ButtonItem>
         </PanelSectionRow>
       )}
@@ -111,6 +133,7 @@ export function ShotGrid({ selected, onPick }: { selected: string | null; onPick
 
 export function UploadScreenshot() {
   const [shot, setShot] = useState<Shot | null>(null);
+  const [initDone, setInitDone] = useState(false);
   const [preview, setPreview] = useState<string | null>(null);
   const [picking, setPicking] = useState(false);
   const [step, setStep] = useState<Step>({ kind: "start" });
@@ -118,14 +141,34 @@ export function UploadScreenshot() {
 
   // Start with the newest screenshot.
   useEffect(() => {
-    call<[number, number], { items: Shot[] }>("list_screenshots", 0, 1).then((r) => r?.items?.[0] && setShot(r.items[0]));
+    let alive = true;
+    call<[number, number], { items: Shot[] }>("list_screenshots", 0, 1)
+      .then((r) => {
+        if (!alive) return;
+        if (r?.items?.[0]) setShot(r.items[0]);
+      })
+      .catch(() => {})
+      .finally(() => alive && setInitDone(true));
+    return () => {
+      alive = false;
+    };
   }, []);
 
   useEffect(() => {
     if (!shot) return;
+    let alive = true;
     setPreview(shot.thumb);
-    call<[string], { image?: string }>("get_screenshot", shot.id).then((r) => r?.image && setPreview(r.image));
+    call<[string], { image?: string }>("get_screenshot", shot.id)
+      .then((r) => alive && r?.image && setPreview(r.image))
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
   }, [shot?.id]);
+
+  if (!initDone && !shot) {
+    return <Hint>Loading screenshots...</Hint>;
+  }
 
   if (picking || !shot) {
     return (

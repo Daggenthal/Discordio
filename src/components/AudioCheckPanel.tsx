@@ -88,9 +88,9 @@ export function AudioCheckPanel() {
             <div style={{ height: 10, borderRadius: 5, background: "rgba(255,255,255,0.12)", overflow: "hidden" }}>
               <div
                 style={{
-                  width: `${Math.round((testing ? level : mic?.peak ?? 0) * 100)}%`,
+                  width: `${Math.round(Math.max(0, Math.min(1, testing ? level : mic?.peak ?? 0)) * 100)}%`,
                   height: "100%",
-                  background: level > 0.6 ? "#f0b232" : "#23a55a",
+                  background: (testing ? level : mic?.peak ?? 0) > 0.6 ? "#f0b232" : "#23a55a",
                   transition: "width 90ms linear",
                 }}
               />
@@ -115,7 +115,7 @@ export function AudioCheckPanel() {
           <div style={{ ...small, color: sound.error ? "#ed4245" : undefined }}>
             {sound.error
               ? `No sound: ${sound.error}`
-              : `Played ${sound.how}. If you heard nothing, pick another speaker or headset in Settings.`}
+              : `Played ${sound.how}. If you heard nothing, pick another speaker or headset in Audio Settings.`}
             {!sound.error && sound.activated === false && " (Sound is still blocked in the Discord view.)"}
           </div>
         </PanelSectionRow>
