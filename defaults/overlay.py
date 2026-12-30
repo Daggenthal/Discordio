@@ -16,13 +16,17 @@ Run by main.py with DISPLAY / XAUTHORITY taken from the Steam session.
 import ctypes
 import ctypes.util
 import hashlib
+import http.client
 import json
 import math
 import os
 import sys
+import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
+from collections import OrderedDict
 
 # gamescope overlays are X11 windows; never let GTK choose Wayland.
 os.environ["GDK_BACKEND"] = "x11"
@@ -37,9 +41,13 @@ from gi.repository import Gdk, GdkPixbuf, GLib, Gtk  # noqa: E402
 import cairo  # noqa: E402
 
 STATE_URL = os.environ.get("DISCORDIO_OVERLAY_URL", "http://127.0.0.1:65123/overlay")
-CACHE_DIR = os.environ.get("DISCORDIO_CACHE", "/tmp/discordio-overlay")
-POLL_MS = 100
+OVERLAY_TOKEN = os.environ.get("DISCORDIO_OVERLAY_TOKEN", "")
+CACHE_DIR = os.environ.get("DISCORDIO_CACHE", os.path.join(tempfile.gettempdir(), f"discordio-overlay-{os.getuid()}"))
+POLL_MS = 150
 FRAME_MS = 16
+MAX_AVATAR_BYTES = 2 * 1024 * 1024
+MAX_PIXBUFS = 100
+ALLOWED_AVATAR_HOSTS = ("cdn.discordapp.com", "media.discordapp.net")
 
 # Look (sizes are for 1080p and scale with the screen).
 PAD = 10
@@ -92,28 +100,46 @@ def mark_as_gamescope_overlay(xid):
 
 class Avatars:
     def __init__(self, on_ready):
-        os.makedirs(CACHE_DIR, exist_ok=True)
-        self.pixbufs = {}
+        os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
+        self.pixbufs = OrderedDict()
         self.pending = set()
         self.failed = {}  # url -> time of last failure, for retry backoff
+        self._lock = threading.Lock()
         # Called when a download finishes. Without it, an avatar that arrived
         # after the last state change stayed blank until something else
         # (like leaving and rejoining) forced a redraw.
         self.on_ready = on_ready
 
+    @staticmethod
+    def _is_safe_url(url):
+        try:
+            parsed = urllib.parse.urlparse(url)
+            host = (parsed.hostname or "").lower()
+            return parsed.scheme == "https" and (
+                host in ALLOWED_AVATAR_HOSTS
+                or host.endswith(".discordapp.com")
+                or host.endswith(".discordapp.net")
+            )
+        except Exception:
+            return False
+
     def get(self, url, size):
-        if not url:
+        if not isinstance(url, str) or not url:
             return None
         # gdk-pixbuf often lacks a WebP loader, so ask Discord's CDN for PNG.
         url = url.replace(".webp", ".png")
+        if not self._is_safe_url(url):
+            return None
         key = (url, size)
         if key in self.pixbufs:
+            self.pixbufs.move_to_end(key)
             return self.pixbufs[key]
-        if url in self.failed and time.monotonic() - self.failed[url] < 10:
-            return None
-        if url not in self.pending:
-            self.pending.add(url)
-            threading.Thread(target=self._fetch, args=(url, size), daemon=True).start()
+        with self._lock:
+            if url in self.failed and time.monotonic() - self.failed[url] < 30:
+                return None
+            if key not in self.pending:
+                self.pending.add(key)
+                threading.Thread(target=self._fetch, args=(url, size), daemon=True).start()
         return None
 
     def _fetch(self, url, size):
@@ -121,24 +147,39 @@ class Avatars:
         try:
             if not os.path.exists(path):
                 req = urllib.request.Request(url, headers={"User-Agent": "Discordio"})
-                with urllib.request.urlopen(req, timeout=10) as r, open(path, "wb") as f:
-                    f.write(r.read())
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    data = r.read(MAX_AVATAR_BYTES + 1)
+                if len(data) > MAX_AVATAR_BYTES:
+                    raise ValueError("avatar exceeds size limit")
+                fd, tmp = tempfile.mkstemp(prefix=".av-", suffix=".tmp", dir=CACHE_DIR)
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(data)
+                    os.replace(tmp, path)
+                except Exception:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                    raise
             pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, size, size, True)
             GLib.idle_add(self._store, url, size, pb)
         except Exception as e:
             log("avatar failed:", url, e)
-            self.failed[url] = time.monotonic()
-            try:
-                os.remove(path)  # don't keep a partial download
-            except OSError:
-                pass
-            GLib.idle_add(self.on_ready)  # redraw so the retry is attempted
+            with self._lock:
+                self.failed[url] = time.monotonic()
         finally:
-            self.pending.discard(url)
+            with self._lock:
+                self.pending.discard((url, size))
 
     def _store(self, url, size, pb):
-        self.pixbufs[(url, size)] = pb
-        self.failed.pop(url, None)
+        key = (url, size)
+        self.pixbufs[key] = pb
+        self.pixbufs.move_to_end(key)
+        while len(self.pixbufs) > MAX_PIXBUFS:
+            self.pixbufs.popitem(last=False)
+        with self._lock:
+            self.failed.pop(url, None)
         self.on_ready()
         return False
 
@@ -179,7 +220,9 @@ class Overlay:
         self.avatars = Avatars(self._avatar_ready)
         self.animating = False
         self.last_frame = time.monotonic()
-        self.fetching = False
+        self._fade_wake_id = None
+        self._parsed_url = urllib.parse.urlparse(STATE_URL)
+        self._req_headers = {"X-Discordio-Token": OVERLAY_TOKEN} if OVERLAY_TOKEN else {}
 
         win = Gtk.Window(type=Gtk.WindowType.POPUP)
         screen = win.get_screen()
@@ -191,14 +234,10 @@ class Overlay:
         win.set_accept_focus(False)
         win.set_keep_above(True)
 
-        display = Gdk.Display.get_default()
-        monitor = display.get_primary_monitor() or display.get_monitor(0)
-        g = monitor.get_geometry()
-        self.screen_w, self.screen_h = g.width, g.height
-        self.scale = max(0.75, g.height / 1080.0)
-        self.base_scale = self.scale
-        win.move(g.x, g.y)
-        win.resize(g.width, g.height)
+        self.win = win
+        self._update_geometry()
+        screen.connect("size-changed", lambda *_: self._update_geometry())
+        screen.connect("monitors-changed", lambda *_: self._update_geometry())
         win.connect("draw", self.draw)
         win.realize()
 
@@ -207,33 +246,69 @@ class Overlay:
         gdkwin.input_shape_combine_region(cairo.Region(), 0, 0)
         mark_as_gamescope_overlay(gdkwin.get_xid())
         win.show_all()
-        self.win = win
-        log(f"running on {os.environ.get('DISPLAY')} at {g.width}x{g.height}, scale {self.scale:.2f}")
+        log(f"running on {os.environ.get('DISPLAY')} at {self.screen_w}x{self.screen_h}, scale {self.scale:.2f}")
 
-        GLib.timeout_add(POLL_MS, self.poll)
+        # Single event-driven SSE thread (0 wakeups while idle; instant updates on change).
+        threading.Thread(target=self._poll_loop, daemon=True).start()
+
+    def _update_geometry(self):
+        display = Gdk.Display.get_default()
+        monitor = display.get_primary_monitor() or display.get_monitor(0)
+        if not monitor:
+            return
+        g = monitor.get_geometry()
+        self.screen_w, self.screen_h = g.width, g.height
+        self.scale = max(0.75, g.height / 1080.0)
+        self.base_scale = self.scale
+        self.win.move(g.x, g.y)
+        self.win.resize(g.width, g.height)
+        if self.win.get_realized():
+            self.win.queue_draw()
 
     def _avatar_ready(self):
         if getattr(self, "win", None):
             self.win.queue_draw()
         return False
 
-    # -- data
+    # -- data (SSE push from /overlay/events, with HTTP fallback)
 
-    def poll(self):
-        if self.avatars.failed:
-            self.win.queue_draw()  # lets failed avatar downloads retry
-        if not self.fetching:
-            self.fetching = True
-            threading.Thread(target=self._fetch_state, daemon=True).start()
-        return True
-
-    def _fetch_state(self):
-        try:
-            with urllib.request.urlopen(STATE_URL, timeout=1) as r:
-                state = json.loads(r.read())
-        except Exception:
-            state = None
-        GLib.idle_add(self._apply, state)
+    def _poll_loop(self):
+        host = self._parsed_url.hostname or "127.0.0.1"
+        port = self._parsed_url.port or 80
+        base_path = (self._parsed_url.path or "/overlay").rstrip("/")
+        events_path = base_path + "/events"
+        if self._parsed_url.query:
+            events_path += "?" + self._parsed_url.query
+        headers = {**self._req_headers, "Accept": "text/event-stream"}
+        while True:
+            conn = None
+            try:
+                conn = http.client.HTTPConnection(host, port, timeout=25)
+                conn.request("GET", events_path, headers=headers)
+                resp = conn.getresponse()
+                if resp.status != 200:
+                    raise RuntimeError(f"SSE HTTP {resp.status}")
+                while True:
+                    raw = resp.readline()
+                    if not raw:
+                        break
+                    line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                    if line.startswith("data:"):
+                        payload = line[5:].lstrip()
+                        if payload:
+                            try:
+                                GLib.idle_add(self._apply, json.loads(payload))
+                            except Exception:
+                                pass
+            except Exception:
+                GLib.idle_add(self._apply, None)
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            time.sleep(1.0)
 
     # -- stream picture-in-picture: the latest frame as a JPEG from the plugin
 
@@ -254,23 +329,51 @@ class Overlay:
     def _pip_loop(self):
         """Fetch frames at the chosen frame rate, independent of the state poll."""
         last = object()  # nothing shown yet
+        host = self._parsed_url.hostname or "127.0.0.1"
+        port = self._parsed_url.port or 80
+        pip_path = (self._parsed_url.path or "/overlay").rstrip("/") + "/pip.jpg"
+        conn = None
         try:
             while getattr(self, "pip_state", None):
                 t0 = time.monotonic()
                 try:
-                    with urllib.request.urlopen(STATE_URL.rstrip("/") + "/pip.jpg", timeout=1) as r:
-                        seq = r.headers.get("X-Seq")
-                        body = r.read()
-                    if seq is None or seq != last:
+                    if conn is None:
+                        conn = http.client.HTTPConnection(host, port, timeout=1.5)
+                    conn.request("GET", pip_path, headers=self._req_headers)
+                    r = conn.getresponse()
+                    seq = r.getheader("X-Seq")
+                    body = r.read()
+                    if r.status == 200 and (seq is None or seq != last):
                         last = seq
                         loader = GdkPixbuf.PixbufLoader()
-                        loader.write(body)
-                        loader.close()
-                        GLib.idle_add(self._pip_ready, seq, loader.get_pixbuf())
+                        pix = None
+                        try:
+                            loader.write(body)
+                        finally:
+                            try:
+                                loader.close()
+                            except Exception:
+                                pass
+                        pix = loader.get_pixbuf()
+                        if pix is not None:
+                            GLib.idle_add(self._pip_ready, seq, pix)
+                    elif r.status != 200:
+                        time.sleep(0.2)
                 except Exception:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        conn = None
                     time.sleep(0.2)
                 time.sleep(max(0.0, 1.0 / getattr(self, "pip_fps", 30) - (time.monotonic() - t0)))
         finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
             self.pip_running = False
 
     def _pip_ready(self, seq, pix):
@@ -322,14 +425,21 @@ class Overlay:
             self.text(cr, pip["name"], name_x, y + h - 11 * s, x + w - name_x - 8 * s)
 
     def _apply(self, state):
-        self.fetching = False
         try:
             self._pip_check(state)
         except Exception:
             pass
         self.state_time = time.monotonic()
-        old = json.dumps(self.state, sort_keys=True) if self.state else None
+        old = self._state_sig if hasattr(self, "_state_sig") else None
+        # Ignore per-poll message 'age' drift when checking if state actually changed.
+        def _sig(st):
+            if not st:
+                return None
+            msgs = [{k: v for k, v in m.items() if k != "age"} for m in (st.get("messages") or [])]
+            return json.dumps({**st, "messages": msgs}, sort_keys=True)
+        new_sig = _sig(state)
         self.state = state
+        self._state_sig = new_sig
         voice = (state or {}).get("voice")
         ids = set()
         for m in (voice or {}).get("members", []):
@@ -341,13 +451,41 @@ class Overlay:
         for gone in set(self.members) - ids:
             del self.members[gone]
         # Only redraw when something changed; animation frames handle the rest.
-        if json.dumps(state, sort_keys=True) != old:
+        if new_sig != old:
             self.kick()
         return False
 
     # -- animation
 
+    def _messages_need_animation(self):
+        """True only while a message is actively fading in/out or a call card is pulsing."""
+        state = self.state or {}
+        msgs = state.get("messages") or []
+        if not msgs:
+            return False, None
+        ttl = float((state.get("settings") or {}).get("message_duration") or 8)
+        elapsed = time.monotonic() - self.state_time
+        next_wake = None
+        for m in msgs:
+            if m.get("kind") == "call":
+                return True, None
+            age = float(m.get("age") or 0) + elapsed
+            m_ttl = float(m.get("ttl") or ttl)
+            if age < 0.28:
+                return True, None
+            if not m.get("sticky"):
+                fade_start = max(0.28, m_ttl - 0.45)
+                if age >= fade_start:
+                    return True, None
+                wait = fade_start - age
+                if next_wake is None or wait < next_wake:
+                    next_wake = wait
+        return False, next_wake
+
     def kick(self):
+        if self._fade_wake_id is not None:
+            GLib.source_remove(self._fade_wake_id)
+            self._fade_wake_id = None
         if not self.animating:
             self.animating = True
             self.last_frame = time.monotonic()
@@ -358,14 +496,22 @@ class Overlay:
         now = time.monotonic()
         dt = min(0.05, now - self.last_frame)
         self.last_frame = now
-        moving = bool((self.state or {}).get("messages"))  # fade in / out
+        msg_moving, next_wake = self._messages_need_animation()
+        moving = msg_moving
         for m in self.members.values():
             moving = m.step(dt) or moving
         self.win.queue_draw()
         if not moving:
             self.animating = False
+            if next_wake is not None and self._fade_wake_id is None:
+                self._fade_wake_id = GLib.timeout_add(max(50, int(next_wake * 1000)), self._on_fade_wake)
             return False
         return True
+
+    def _on_fade_wake(self):
+        self._fade_wake_id = None
+        self.kick()
+        return False
 
     # -- drawing
 
@@ -383,7 +529,11 @@ class Overlay:
         # Overlay options: size and opacity (whole overlay), and showing only
         # who's talking (the panel disappears when nobody is).
         self.scale = getattr(self, "base_scale", self.scale) * SIZES.get(settings.get("overlay_size"), 1.0)
-        opacity = max(0.3, min(1.0, float(settings.get("overlay_opacity", 100)) / 100.0))
+        try:
+            op_val = settings.get("overlay_opacity")
+            opacity = max(0.3, min(1.0, float(100 if op_val is None else op_val) / 100.0))
+        except (TypeError, ValueError):
+            opacity = 1.0
         if voice and settings.get("overlay_speakers_only"):
             talking = [m for m in voice.get("members", []) if m.get("speaking")]
             voice = {**voice, "members": talking} if talking else None
@@ -397,11 +547,11 @@ class Overlay:
     def draw_voice(self, cr, state, voice, settings):
         """The voice panel. Returns its height (to stack message cards below it)."""
         s = self.scale
-        members = voice.get("members", [])
+        members = voice.get("members") or []
         w = WIDTH * s
         header_h = 44 * s
         h = header_h + len(members) * ROW_H * s + PAD * s
-        pos = settings.get("overlay_position", "top-left")
+        pos = settings.get("overlay_position") or "top-left"
         x = MARGIN * s if "left" in pos else self.screen_w - w - MARGIN * s
         y = MARGIN * s if "top" in pos else self.screen_h - h - MARGIN * s
 
@@ -418,11 +568,11 @@ class Overlay:
         me = state.get("me") or {}
         if me.get("live"):
             right = self.tag(cr, "LIVE", right, y + 9 * s, s, RED) - 6 * s
-        self.text(cr, voice.get("channel_name", "Voice"), x + PAD * s, y + 20 * s, right - x - PAD * s)
+        self.text(cr, voice.get("channel_name") or "Voice", x + PAD * s, y + 20 * s, right - x - PAD * s)
         cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
         cr.set_font_size(11 * s)
         cr.set_source_rgba(1, 1, 1, 0.6)
-        self.text(cr, voice.get("guild_name", ""), x + PAD * s, y + 36 * s, w - 2 * PAD * s)
+        self.text(cr, voice.get("guild_name") or "", x + PAD * s, y + 36 * s, w - 2 * PAD * s)
 
         # Members
         ry = y + header_h
@@ -437,26 +587,30 @@ class Overlay:
     # -- message popups
 
     def wrap(self, cr, text, max_w, max_lines):
-        words, lines, cur = text.replace("\n", " ").split(" "), [], ""
+        words, lines, cur = str(text or "").replace("\n", " ").split(" "), [], ""
         for word in words:
+            if len(lines) >= max_lines:
+                break
             trial = (cur + " " + word).strip()
             if cr.text_extents(trial).x_advance <= max_w:
                 cur = trial
                 continue
             if cur:
                 lines.append(cur)
+                if len(lines) >= max_lines:
+                    cur = ""
+                    break
             cur = word
-            while cr.text_extents(cur).x_advance > max_w and len(cur) > 1:  # very long word
+            while len(lines) < max_lines and cr.text_extents(cur).x_advance > max_w and len(cur) > 1:  # very long word
                 cut = len(cur)
                 while cut > 1 and cr.text_extents(cur[:cut]).x_advance > max_w:
                     cut -= 1
                 lines.append(cur[:cut])
                 cur = cur[cut:]
-            if len(lines) >= max_lines:
-                break
         if cur and len(lines) < max_lines:
             lines.append(cur)
-        if len(lines) == max_lines and " ".join(lines) != text.strip():
+        lines = lines[:max_lines]
+        if len(lines) == max_lines and " ".join(lines) != str(text or "").strip():
             last = lines[-1]
             while last and cr.text_extents(last + "...").x_advance > max_w:
                 last = last[:-1]
@@ -468,9 +622,9 @@ class Overlay:
             return
         s = self.scale
         w = 320 * s
-        pos = settings.get("message_position", "top-left")
-        ttl = float(settings.get("message_duration", 8))
-        share = panel_h and pos == settings.get("overlay_position", "top-left")
+        pos = settings.get("message_position") or "top-left"
+        ttl = float(settings.get("message_duration") or 8)
+        share = panel_h and pos == (settings.get("overlay_position") or "top-left")
         x = MARGIN * s if "left" in pos else self.screen_w - w - MARGIN * s
         top = "top" in pos
         cursor = MARGIN * s + (panel_h + 10 * s if share else 0)
@@ -524,7 +678,7 @@ class Overlay:
             cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
             cr.set_font_size(13 * s)
             cr.set_source_rgba(1, 1, 1, a)
-            self.text(cr, m.get("name", ""), text_x, ty, text_w)
+            self.text(cr, m.get("name") or "", text_x, ty, text_w)
             if has_ctx:
                 ty += 14 * s
                 cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
@@ -586,7 +740,7 @@ class Overlay:
         cr.set_font_size(13 * s)
         cr.set_source_rgba(1, 1, 1, max(alpha, 0.7))
         nx = ax + size + 8 * s
-        self.text(cr, m.get("name", ""), nx, y + ROW_H * s / 2 + 4.5 * s + off * 0.5, right - nx - 4 * s)
+        self.text(cr, m.get("name") or "", nx, y + ROW_H * s / 2 + 4.5 * s + off * 0.5, right - nx - 4 * s)
 
     # -- primitives
 
@@ -601,6 +755,7 @@ class Overlay:
 
     @staticmethod
     def text(cr, s, x, y, max_w):
+        s = str(s or "")
         if max_w <= 0:
             return
         if cr.text_extents(s).x_advance > max_w:

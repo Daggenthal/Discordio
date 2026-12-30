@@ -15,12 +15,27 @@ counters / latency feed the diagnostics.
 """
 
 import asyncio
+import hmac
 import time
+from urllib.parse import urlparse
 
 from aiohttp import WSMsgType  # type: ignore
-from aiohttp.web import WebSocketResponse  # type: ignore
+from aiohttp.web import Response, WebSocketResponse  # type: ignore
 
 from . import diag
+
+ALLOWED_ORIGINS = {"discord.com", "ptb.discord.com", "canary.discord.com"}
+MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024
+
+
+def _origin_allowed(origin):
+    if not origin:
+        return True
+    try:
+        parsed = urlparse(origin)
+        return parsed.scheme == "https" and parsed.hostname in ALLOWED_ORIGINS
+    except Exception:
+        return False
 
 
 class BridgeError(Exception):
@@ -28,8 +43,10 @@ class BridgeError(Exception):
 
 
 class Bridge:
-    def __init__(self, logger):
+    def __init__(self, logger, token=None, server_token=None):
         self.log = logger
+        self.token = token
+        self.server_token = server_token
         self.ws = None
         self.version = None
         self.connected_at = 0
@@ -49,12 +66,32 @@ class Bridge:
         """Handle an event from the page: fn(data), may be async."""
         self._handlers.setdefault(name, []).append(fn)
 
+    def _fail_pending(self, message):
+        for fut in self._pending.values():
+            if not fut.done():
+                fut.set_exception(BridgeError(message))
+        self._pending.clear()
+
     async def handle(self, request):
+        if not _origin_allowed(request.headers.get("Origin")):
+            self.log.warning("Bridge: rejected WebSocket from disallowed Origin")
+            return Response(status=403, text="forbidden origin")
+        if self.token:
+            supplied = request.query.get("token", "")
+            if not hmac.compare_digest(supplied, self.token):
+                self.log.warning("Bridge: rejected WebSocket with invalid token")
+                return Response(status=403, text="forbidden")
+
         # Several sockets can be open (a reloading page, or an older script
         # version); only the one that most recently said hello is used. Never
         # close the active one just because another connected.
-        ws = WebSocketResponse(max_msg_size=0, heartbeat=20)
+        ws = WebSocketResponse(max_msg_size=MAX_WS_MESSAGE_BYTES, heartbeat=20)
         await ws.prepare(request)
+        if self.server_token:
+            try:
+                await ws.send_json({"t": "welcome", "token": self.server_token})
+            except Exception:
+                return ws
         self._sockets.add(ws)
         self.stats["connects"] += 1
         if not self.connected:
@@ -69,6 +106,7 @@ class Bridge:
                     if data.get("t") == "hello":
                         if self.ws is not None and self.ws is not ws and not self.ws.closed:
                             self.log.info("Bridge: Discord page reloaded, switching to the new connection")
+                            self._fail_pending("Discord page reloaded")
                         self.ws = ws
                         self.connected_at = time.time()
                     elif ws is not self.ws:
@@ -80,10 +118,7 @@ class Bridge:
             self._sockets.discard(ws)
             if self.ws is ws:
                 self.ws = None
-                for fut in self._pending.values():
-                    if not fut.done():
-                        fut.set_exception(BridgeError("Discord page disconnected"))
-                self._pending.clear()
+                self._fail_pending("Discord page disconnected")
                 diag.set("bridge", diag.WARN, "Discord page disconnected (it reconnects by itself)")
                 await self._emit("disconnected", None)
                 # After an update or a view restart, an old Discord page and
@@ -146,7 +181,13 @@ class Bridge:
         self._pending[rid] = fut
         started = time.monotonic()
         self.stats["requests"] += 1
-        await self.ws.send_json({"t": "req", "id": rid, "method": method, "params": params or {}})
+        try:
+            await self.ws.send_json({"t": "req", "id": rid, "method": method, "params": params or {}})
+        except Exception as e:
+            self._pending.pop(rid, None)
+            self.stats["failed"] += 1
+            self._failure(method, f"send failed: {e}")
+            raise BridgeError(f"Discord bridge send failed for {method}: {e}") from e
         try:
             result = await asyncio.wait_for(fut, timeout)
         except asyncio.TimeoutError:
@@ -169,7 +210,10 @@ class Bridge:
 
     async def push(self, name, data=None):
         if self.connected:
-            await self.ws.send_json({"t": "push", "name": name, "data": data})
+            try:
+                await self.ws.send_json({"t": "push", "name": name, "data": data})
+            except Exception as e:
+                self.log.warning(f"Bridge push {name} failed: {e}")
 
     def info(self):
         return {

@@ -47,20 +47,25 @@ CREATE_JS = r"""
     try { view.m_browserView.SetFocus(false); } catch (e) {}
 
     // Shrink while the on-screen keyboard is up, so the text box stays visible.
+    // Guarded so restarting the view never stacks duplicate callbacks, and
+    // skipped while stealth/hidden so closing a game keyboard never flashes DMs.
     let kb = "ok";
     try {
-        main.m_VirtualKeyboardManager.IsShowingVirtualKeyboard.m_callbacks.m_vecCallbacks.push((shown) => {
-            const v = window.DISCORDIO_VIEW;
-            if (!v) return;
-            const h = shown ? Math.round(v.HEIGHT * 0.6) : v.HEIGHT;
-            try { v.m_browserView.SetBounds(0, 0, v.WIDTH, h); } catch (e) {}
-        });
+        if (!window.__DISCORDIO_KB_HOOKED) {
+            window.__DISCORDIO_KB_HOOKED = true;
+            main.m_VirtualKeyboardManager.IsShowingVirtualKeyboard.m_callbacks.m_vecCallbacks.push((shown) => {
+                const v = window.DISCORDIO_VIEW;
+                if (!v || window.__DISCORDIO_STEALTH || !window.__DISCORDIO_VISIBLE) return;
+                const h = shown ? Math.round(v.HEIGHT * 0.6) : v.HEIGHT;
+                try { v.m_browserView.SetBounds(0, 0, v.WIDTH, h); } catch (e) {}
+            });
+        }
     } catch (e) { kb = "keyboard resize unavailable"; }
     return kb;
 })()
 """.replace("PLACEHOLDER", json.dumps(PLACEHOLDER))
 
-SHOW_KEYBOARD_JS = "window.DISCORDIO_VIEW && window.DISCORDIO_VIEW.m_virtualKeyboardHost.m_showKeyboard()"
+SHOW_KEYBOARD_JS = "window.DISCORDIO_VIEW && window.DISCORDIO_VIEW.m_virtualKeyboardHost && window.DISCORDIO_VIEW.m_virtualKeyboardHost.m_showKeyboard()"
 DESTROY_JS = """
 (() => {
     const v = window.DISCORDIO_VIEW;
@@ -90,6 +95,12 @@ class DiscordView:
     async def shared_context(self):
         if self.shared and self.shared.connected:
             return self.shared
+        if self.shared:
+            try:
+                await self.shared.close()
+            except Exception:
+                pass
+            self.shared = None
         info = await cdp.find_target(lambda t: t.get("title") == "SharedJSContext")
         if not info:
             raise cdp.CDPError("Steam's SharedJSContext tab wasn't found")
@@ -110,17 +121,30 @@ class DiscordView:
     async def run(self):
         """Create the view and keep it alive. Never returns."""
         backoff = 2
-        while True:
-            try:
-                await self._create()
-                backoff = 2
-                await self._watch()
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                self.log.warning(f"Discord view: {e}")
-                await asyncio.sleep(backoff)
-                backoff = min(30, backoff * 2)
+        try:
+            while True:
+                try:
+                    await self._create()
+                    backoff = 2
+                    await self._watch()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    self.log.warning(f"Discord view: {e}")
+                    await asyncio.sleep(backoff)
+                    backoff = min(30, backoff * 2)
+        finally:
+            await self.close()
+
+    async def close(self):
+        for attr in ("target", "shared"):
+            t = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if t:
+                try:
+                    await t.close()
+                except Exception:
+                    pass
 
     async def _create(self):
         diag.set("steam_ui", diag.PENDING, "connecting to Steam's UI debugger")
@@ -200,6 +224,11 @@ class DiscordView:
                 if still:
                     try:
                         await self.target.connect()
+                        await self.target.send("Page.enable")
+                        await self.target.send("Runtime.enable")
+                        source = await self._page_source()
+                        await self.target.send("Page.addScriptToEvaluateOnNewDocument", {"source": source})
+                        self._perf_target = None  # force Performance.enable on next usage()
                         continue
                     except Exception:
                         pass
@@ -245,11 +274,11 @@ class DiscordView:
         never exposing your DMs. Off: hidden again (still 1x1 until opened).
         """
         js = ("(() => { const v = window.DISCORDIO_VIEW; if (!v || !v.m_browserView) return false; const b = v.m_browserView; "
-              + ("b.SetBounds(0, 0, 1, 1); b.SetVisible(true); try { b.SetFocus(false); } catch (e) {} "
+              + ("window.__DISCORDIO_STEALTH = true; b.SetBounds(0, 0, 1, 1); b.SetVisible(true); try { b.SetFocus(false); } catch (e) {} "
                  if on else
                  # Stays 1x1 while hidden: if hiding ever fails, nothing shows.
                  # Opening Discord from the QAM sets its full size again.
-                 "b.SetVisible(false); try { b.SetFocus(false); } catch (e) {} ")
+                 "window.__DISCORDIO_STEALTH = false; window.__DISCORDIO_VISIBLE = false; b.SetVisible(false); try { b.SetFocus(false); } catch (e) {} ")
               + "return true; })()")
         return await (await self.shared_context()).evaluate(js, timeout=5)
 

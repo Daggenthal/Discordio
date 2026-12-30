@@ -53,7 +53,8 @@ def list_input_devices():
     """Every input device: name, event node, vendor, virtual or not, gamepad or not."""
     out = []
     try:
-        text = open("/proc/bus/input/devices").read()
+        with open("/proc/bus/input/devices") as f:
+            text = f.read()
     except Exception:
         return out
     for block in text.strip().split("\n\n"):
@@ -147,12 +148,14 @@ class Pad:
         return m
 
     def read(self):
-        """Returns the new mask if it changed, else None."""
-        changed = False
+        """Returns a list of distinct masks seen across SYN_REPORTs in this read."""
+        masks = []
         try:
             data = os.read(self.fd, EVENT.size * 64)
         except BlockingIOError:
-            return None
+            return masks
+        if not data:
+            raise OSError("evdev EOF")
         for i in range(0, len(data) - EVENT.size + 1, EVENT.size):
             _, _, etype, code, value = EVENT.unpack_from(data, i)
             self.events += 1
@@ -167,8 +170,8 @@ class Pad:
                 m = self.compute()
                 if m != self.mask:
                     self.mask = m
-                    changed = True
-        return self.mask if changed else None
+                    masks.append(m)
+        return masks
 
     def close(self):
         try:
@@ -202,12 +205,16 @@ class Gamepads:
         if self.task:
             self.task.cancel()
             self.task = None
-        loop = asyncio.get_event_loop()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
         for p in self.pads.values():
-            try:
-                loop.remove_reader(p.fd)
-            except Exception:
-                pass
+            if loop is not None:
+                try:
+                    loop.remove_reader(p.fd)
+                except Exception:
+                    pass
             p.close()
         self.pads.clear()
         diag.log_external("[controller]", "stopped reading controllers")
@@ -229,11 +236,11 @@ class Gamepads:
 
         def readable(p=pad):
             try:
-                m = p.read()
+                masks = p.read()
             except OSError:
                 self._detach(p.path)
                 return
-            if m is not None:
+            for m in masks:
                 try:
                     self.on_change(p.path, p.name, m)
                 except Exception:
@@ -250,22 +257,34 @@ class Gamepads:
                 asyncio.get_running_loop().remove_reader(pad.fd)
             except Exception:
                 pass
+            was_pressed = pad.mask != 0
             pad.close()
+            if was_pressed:
+                try:
+                    self.on_change(pad.path, pad.name, 0)
+                except Exception:
+                    pass
             self.log.info(f"Controller shortcuts: {pad.name} disconnected")
 
     async def _run(self):
         while self.wanted:
-            found = dict(find_gamepads())
-            for path in list(self.pads):
-                if path not in found:
-                    self._detach(path)
-            for path, name in found.items():
-                if path not in self.pads:
-                    self._attach(path, name)
-            names = ", ".join(p.name for p in self.pads.values())
-            if self.pads:
-                self.error = None
-                diag.set("controller", diag.OK, f"reading {names}")
-            else:
-                diag.set("controller", diag.WARN, self.error or "no controller found (connect one, it's picked up automatically)")
+            try:
+                found = dict(find_gamepads())
+                for path in list(self.pads):
+                    if path not in found:
+                        self._detach(path)
+                for path, name in found.items():
+                    if path not in self.pads:
+                        self._attach(path, name)
+                names = ", ".join(p.name for p in self.pads.values())
+                if self.pads:
+                    self.error = None
+                    diag.set("controller", diag.OK, f"reading {names}")
+                else:
+                    diag.set("controller", diag.WARN, self.error or "no controller found (connect one, it's picked up automatically)")
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self.error = str(e)
+                diag.set("controller", diag.WARN, f"controller scan error: {e}")
             await asyncio.sleep(3)  # hotplug: controllers connecting / disconnecting

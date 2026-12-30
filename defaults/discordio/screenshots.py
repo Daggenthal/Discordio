@@ -10,6 +10,10 @@ import hashlib
 from pathlib import Path
 
 
+MAX_SCREENSHOT_BYTES = 25 * 1024 * 1024
+MAX_THUMB_BYTES = 400_000
+
+
 class Screenshots:
     def __init__(self, home):
         self.home = Path(home)
@@ -33,8 +37,12 @@ class Screenshots:
         for root in self._roots():
             for shots in root.glob("*/760/remote/*/screenshots"):
                 appid = shots.parent.name
-                for f in shots.iterdir():
-                    if f.suffix.lower() in (".jpg", ".jpeg", ".png") and f.is_file():
+                try:
+                    entries = list(shots.iterdir())
+                except OSError:
+                    continue
+                for f in entries:
+                    if f.suffix.lower() in (".jpg", ".jpeg", ".png") and not f.is_symlink() and f.is_file():
                         try:
                             files.append((f.stat().st_mtime, appid, f))
                         except OSError:
@@ -44,26 +52,49 @@ class Screenshots:
 
     def list(self, offset=0, limit=12):
         files = self._scan()
+        offset = max(0, int(offset or 0))
+        limit = max(1, min(100, int(limit or 12)))
+        if offset == 0:
+            self.by_id.clear()
         out = []
         for mtime, appid, f in files[offset:offset + limit]:
             sid = hashlib.sha1(str(f).encode()).hexdigest()[:16]
             self.by_id[sid] = f
             thumb = f.parent / "thumbnails" / f.name
+            thumb_url = None
+            try:
+                if not thumb.is_symlink() and thumb.is_file() and thumb.stat().st_size < MAX_THUMB_BYTES:
+                    thumb_url = self._data_url(thumb)
+            except OSError:
+                pass
             out.append({
                 "id": sid,
                 "appid": int(appid) if appid.isdigit() else 0,
                 "time": mtime,
-                "thumb": self._data_url(thumb) if thumb.exists() and thumb.stat().st_size < 400_000 else None,
+                "thumb": thumb_url,
             })
         return {"items": out, "total": len(files)}
 
     def path(self, sid):
         """Only ids handed out by list() resolve, so nothing else on disk can be read."""
-        return self.by_id.get(sid)
+        p = self.by_id.get(sid)
+        if not p:
+            return None
+        try:
+            if p.is_symlink() or not p.is_file() or p.stat().st_size > MAX_SCREENSHOT_BYTES:
+                return None
+        except OSError:
+            return None
+        return p
 
     def data_url(self, sid):
         p = self.path(sid)
-        return self._data_url(p) if p else None
+        if not p:
+            return None
+        try:
+            return self._data_url(p)
+        except OSError:
+            return None
 
     @staticmethod
     def _data_url(p):
@@ -74,4 +105,7 @@ class Screenshots:
         p = self.path(sid)
         if not p:
             return None, None
-        return base64.b64encode(p.read_bytes()).decode(), p.name
+        try:
+            return base64.b64encode(p.read_bytes()).decode(), p.name
+        except OSError:
+            return None, None

@@ -15,15 +15,17 @@ Methods on Plugin are what the QAM calls.
 import asyncio
 import base64
 import copy
+import hmac
 import json
 import os
 import platform
+import secrets
 import sys
 import time
 from pathlib import Path
 
 import decky  # type: ignore
-from aiohttp.web import AppRunner, Application, Response, TCPSite, get, json_response  # type: ignore
+from aiohttp.web import AppRunner, Application, Response, StreamResponse, TCPSite, get, json_response  # type: ignore
 
 sys.path.append(decky.DECKY_PLUGIN_DIR)
 
@@ -125,15 +127,43 @@ class Plugin:
     capture_events = []   # recent screen-capture events from the page
     mic_events = []
     port = None
+    bridge_token = None
+    server_token = None
+    capture_token = None
+    overlay_token = None
+    _diag_listener = None
+    _overlay_queues = set()
+    _usage_until = 0.0
+    _usage_wake = None
 
     # ------------------------------------------------------------- lifecycle
 
     @classmethod
     async def _main(cls):
         log.info(f"Discordio {VERSION} starting")
+        cls.state = None
+        cls.ready = False
+        cls.incoming = None
+        cls.captcha = False
+        cls.capture_events = []
+        cls.mic_events = []
+        cls.usage_samples = []
+        cls.pip = None
+        cls.pip_paused = False
+        cls.pretending = False
+        cls._call_prev = None
+        cls._overlay_queues = set()
+        cls._usage_until = 0.0
+        cls._usage_wake = asyncio.Event()
+        cls.bridge_token = secrets.token_urlsafe(32)
+        cls.server_token = secrets.token_urlsafe(32)
+        cls.capture_token = secrets.token_urlsafe(32)
+        cls.overlay_token = secrets.token_urlsafe(24)
+
         for d in (SETTINGS_DIR, RUNTIME_DIR):
             d.mkdir(parents=True, exist_ok=True)
-        cls.settings = Settings(SETTINGS_DIR)
+            system.chown_to_user(d, decky)
+        cls.settings = Settings(SETTINGS_DIR, decky=decky)
         privacy.set_enabled(cls.settings.load().get("hide_names", False))
         cls.messages = Messages(cls.settings)
         # One-time reset to 720p: the resolution slider was stuck at 480p,
@@ -142,7 +172,7 @@ class Plugin:
         if not _s.get("resolution_reset_v1"):
             cls.settings.update(stream_resolution="720", resolution_reset_v1=True)
         cls.screenshots = Screenshots(system.session_user(decky)[2])
-        cls.bridge = Bridge(log)
+        cls.bridge = Bridge(log, token=cls.bridge_token, server_token=cls.server_token)
         cls.bridge.on("hello", cls._on_hello)
         cls.bridge.on("state", cls._on_state)
         cls.bridge.on("disconnected", cls._on_disconnected)
@@ -161,11 +191,15 @@ class Plugin:
         cls.bridge.on("mic_level", cls._on_mic_level)
         diag.set("call", diag.OFF, "not in a call")
         diag.set("controller", diag.OFF, "no shortcuts set")
+        diag.set("page_usage", diag.OFF, "measured on demand in Diagnostics")
         from discordio.gamepad import Gamepads
         loop_ = asyncio.get_running_loop()
 
         def pad_changed(path, name, mask):
-            loop_.create_task(decky.emit("pad", {"device": path, "name": name, "mask": str(mask)}))
+            loop_.call_soon_threadsafe(
+                loop_.create_task,
+                decky.emit("pad", {"device": path, "name": name, "mask": str(mask)}),
+            )
 
         cls.gamepads = Gamepads(pad_changed, log)
 
@@ -175,6 +209,7 @@ class Plugin:
         app.add_routes([
             get("/bridge", cls.bridge.handle),
             get("/overlay", cls._http_overlay),
+            get("/overlay/events", cls._http_overlay_events),
             get("/overlay/pip.jpg", cls._http_pip),
             get("/health", lambda r: json_response({"ok": True, "version": VERSION})),
         ])
@@ -183,10 +218,11 @@ class Plugin:
         await TCPSite(cls.runner, "127.0.0.1", cls.port).start()
         log.info(f"Local server on 127.0.0.1:{cls.port}")
 
-        cls.capture = CaptureManager(decky, PLUGIN_DIR, RUNTIME_DIR, cls.settings, log)
+        cls.capture = CaptureManager(decky, PLUGIN_DIR, RUNTIME_DIR, cls.settings, log, token=cls.capture_token)
         cls.overlay = OverlayManager(decky, PLUGIN_DIR, RUNTIME_DIR, cls.settings,
-                                     f"http://127.0.0.1:{cls.port}/overlay", log)
+                                     f"http://127.0.0.1:{cls.port}/overlay", log, token=cls.overlay_token)
         cls.overlay.call_active = lambda: bool((cls.state or {}).get("voice") or cls.incoming)
+        cls.overlay.on_change = cls._notify_overlay
         loop = asyncio.get_running_loop()
         cls.tasks = [loop.create_task(cls.capture.run()), loop.create_task(cls.overlay.run())]
         # The page needs the capture helper's port, which is known once it starts.
@@ -194,10 +230,13 @@ class Plugin:
             if cls.capture.port:
                 break
             await asyncio.sleep(0.1)
+        capture_url = (f"ws://127.0.0.1:{cls.capture.port}/webrtc?token={cls.capture_token}"
+                       if cls.capture.port else "")
         cls.view = DiscordView(PLUGIN_DIR, RUNTIME_DIR, {
             "version": VERSION,
-            "bridgeUrl": f"ws://127.0.0.1:{cls.port}/bridge",
-            "captureUrl": f"ws://127.0.0.1:{cls.capture.port}/webrtc",
+            "bridgeUrl": f"ws://127.0.0.1:{cls.port}/bridge?token={cls.bridge_token}",
+            "serverToken": cls.server_token,
+            "captureUrl": capture_url,
         }, log)
         cls.tasks.append(loop.create_task(cls.view.run()))
         cls.tasks.append(loop.create_task(cls._heartbeat()))
@@ -205,19 +244,34 @@ class Plugin:
 
         async def capture_port_changed(port):
             # The page (and future reloads of it) must use the helper's current address.
-            url = f"ws://127.0.0.1:{port}/webrtc"
+            url = f"ws://127.0.0.1:{port}/webrtc?token={cls.capture_token}"
             cls.view.config["captureUrl"] = url
             await cls.bridge.push("config", {"captureUrl": url})
 
         cls.capture.on_port = capture_port_changed
-        diag.on_change(lambda: loop.create_task(cls._emit_diag()))
+
+        def on_diag_change():
+            try:
+                loop.call_soon_threadsafe(loop.create_task, cls._emit_diag())
+            except RuntimeError:
+                pass
+
+        cls._diag_listener = on_diag_change
+        diag.on_change(on_diag_change)
 
     @classmethod
     async def _unload(cls):
+        if cls._diag_listener is not None:
+            diag.remove_listener(cls._diag_listener)
+            cls._diag_listener = None
         for t in cls.tasks:
             t.cancel()
+        if cls.tasks:
+            await asyncio.gather(*cls.tasks, return_exceptions=True)
+            cls.tasks = []
         try:
-            cls.gamepads.stop()
+            if cls.gamepads:
+                cls.gamepads.stop()
         except Exception:
             pass
         if cls.capture:
@@ -228,15 +282,23 @@ class Plugin:
                 cls.overlay._restore_perf()  # unloading mid-call: give the FPS overlay back
             except Exception:
                 pass
-        if cls.view and cls.view.shared:
+        if cls.view:
+            if cls.view.shared:
+                try:
+                    from discordio.steam_view import DESTROY_JS
+                    await cls.view.shared.evaluate(DESTROY_JS, timeout=3)
+                except Exception:
+                    pass
             try:
-                from discordio.steam_view import DESTROY_JS
-                await cls.view.shared.evaluate(DESTROY_JS, timeout=3)
-                await cls.view.shared.close()
+                await cls.view.close()
             except Exception:
                 pass
         if cls.runner:
             await cls.runner.cleanup()
+        cls.ready = False
+        cls.pip = None
+        cls.pip_paused = False
+        cls.pretending = False
 
     @classmethod
     async def _heartbeat(cls):
@@ -352,6 +414,7 @@ class Plugin:
     async def _on_call_incoming(cls, data):
         _collect_private(data)
         cls.incoming = {**(data or {}), "received": time.time()}
+        cls._notify_overlay()
         caller = (data or {}).get("caller") or {}
         log.info(f"Incoming call from {caller.get('name')}")
         # The overlay shows the call card (where message popups go), so the
@@ -373,6 +436,7 @@ class Plugin:
     async def _on_call_ended(cls, data):
         if cls.incoming and cls.incoming.get("channel_id") == (data or {}).get("channel_id"):
             cls.incoming = None
+            cls._notify_overlay()
         log.info("Call " + ("answered" if (data or {}).get("answered") else "stopped ringing"))
         try:
             await decky.emit("call", {"ringing": False, **(data or {})})
@@ -419,6 +483,7 @@ class Plugin:
     async def set_call_hint(cls, text):
         """How to answer, from the QAM's controller shortcut settings (shown on the overlay card)."""
         cls.call_hint = str(text or "")[:120] or cls.call_hint
+        cls._notify_overlay()
         return True
 
     @classmethod
@@ -430,6 +495,7 @@ class Plugin:
         res = await cls._req("answerCall", {"channelId": channel_id or (cls.incoming or {}).get("channel_id")}, timeout=10)
         if isinstance(res, dict) and not res.get("error"):
             cls.incoming = None
+            cls._notify_overlay()
         return res
 
     @classmethod
@@ -437,6 +503,7 @@ class Plugin:
         res = await cls._req("declineCall", {"channelId": channel_id or (cls.incoming or {}).get("channel_id")}, timeout=10)
         if isinstance(res, dict) and not res.get("error"):
             cls.incoming = None
+            cls._notify_overlay()
         return res
 
     @classmethod
@@ -456,8 +523,11 @@ class Plugin:
     async def _on_hello(cls, data):
         cls.ready = True
         log.info(f"Discord page connected ({data.get('version')})")
-        if cls.capture.port:
-            await cls.bridge.push("config", {"captureUrl": f"ws://127.0.0.1:{cls.capture.port}/webrtc"})
+        if cls.capture and cls.capture.port:
+            url = f"ws://127.0.0.1:{cls.capture.port}/webrtc?token={cls.capture_token}"
+            if cls.view:
+                cls.view.config["captureUrl"] = url
+            await cls.bridge.push("config", {"captureUrl": url})
         await cls._unlock_audio("page connected")
         try:
             if cls.settings.load().get("cameras_hidden"):
@@ -493,6 +563,7 @@ class Plugin:
     async def _on_state(cls, state):
         _collect_private(state)
         cls.state = state
+        cls._notify_overlay()
         user = (state or {}).get("user")
         if state and state.get("loggedIn"):
             diag.set("account", diag.OK, f"logged in as {user.get('name') if user else '?'}")
@@ -503,6 +574,7 @@ class Plugin:
     @classmethod
     async def _on_disconnected(cls, _):
         cls.ready = False
+        cls._notify_overlay()
         await cls._emit_state()
 
     @classmethod
@@ -531,13 +603,21 @@ class Plugin:
             else:
                 stage = "Waiting for Discord to load"
         st = frontend_state(cls.state, cls.ready, stage)
-        if privacy.enabled() and st.get("vc"):
+        if privacy.enabled():
             st = copy.deepcopy(st)
-            st["vc"]["guild_name"] = privacy.server(st["vc"].get("guild_name"))
-            me_id = (st.get("me") or {}).get("id")
-            for u in st["vc"].get("users") or []:
-                if isinstance(u, dict) and u.get("name") and u.get("id") != me_id:
-                    u["name"] = privacy.person(u["name"])
+            if st.get("vc"):
+                st["vc"]["guild_name"] = privacy.server(st["vc"].get("guild_name"))
+                if st["vc"].get("channel_name"):
+                    st["vc"]["channel_name"] = (
+                        privacy.voice_channel_name(st["vc"]["channel_name"]) if st["vc"].get("guild_name")
+                        else privacy.channel_label(st["vc"]["channel_name"])
+                    )
+                me_id = (st.get("me") or {}).get("id")
+                for u in st["vc"].get("users") or []:
+                    if isinstance(u, dict) and u.get("name") and u.get("id") != me_id:
+                        u["name"] = privacy.person(u["name"])
+            if st.get("voice"):
+                st["voice"] = privacy.voice(st["voice"])
         return st
 
     @classmethod
@@ -558,6 +638,8 @@ class Plugin:
             except Exception as e:
                 log.warning(f"message popup: {e}")
         cls.messages.add(m, popup=not quiet and room)
+        if not quiet and room:
+            cls._notify_overlay()
         toast = not quiet and not room
         try:
             shown = m or {}
@@ -597,8 +679,11 @@ class Plugin:
             data = base64.b64decode(d["data"])
         except Exception:
             return
+        was_fresh = cls._pip_fresh()
         cls.pip.update(data=data, seq=int(d.get("seq") or 0), w=d.get("w"), h=d.get("h"), at=time.time(),
                        name=d.get("name") or cls.pip.get("name"))
+        if not was_fresh:
+            cls._notify_overlay()
 
     @classmethod
     async def _on_pip(cls, d):
@@ -606,14 +691,17 @@ class Plugin:
         if d.get("error"):
             diag.set("pip", diag.WARN, d["error"])
             cls.pip = None
+            cls._notify_overlay()
             await cls._pretend_visible(False)
             await decky.emit("pip", {"on": False, "error": d["error"]})
         elif d.get("stopped"):
             cls.pip = None
+            cls._notify_overlay()
             await cls._pretend_visible(False)
             await decky.emit("pip", {"on": False})
         elif d.get("started"):
             diag.set("pip", diag.OK, f"streaming frames to the overlay ({d.get('how')})")
+            cls._notify_overlay()
 
     @classmethod
     def _pip_fresh(cls):
@@ -621,13 +709,22 @@ class Plugin:
         return bool(p and p.get("data") and time.time() - p.get("at", 0) < 3)
 
     @classmethod
+    def _overlay_authorized(cls, request):
+        if not cls.overlay_token:
+            return True
+        supplied = request.query.get("token") or request.headers.get("X-Discordio-Token") or ""
+        return hmac.compare_digest(supplied, cls.overlay_token)
+
+    @classmethod
     async def _http_pip(cls, request):
+        cors = {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}
+        if not cls._overlay_authorized(request):
+            return Response(status=403, headers=cors)
         p = cls.pip
         if not cls._pip_fresh():
-            return Response(status=404)
+            return Response(status=404, headers=cors)
         return Response(body=p["data"], content_type="image/jpeg",
-                        headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store",
-                                 "Access-Control-Expose-Headers": "X-Seq", "X-Seq": str(p.get("seq", 0))})
+                        headers={**cors, "Access-Control-Expose-Headers": "X-Seq", "X-Seq": str(p.get("seq", 0))})
 
     @classmethod
     async def _on_mic(cls, data):
@@ -647,16 +744,29 @@ class Plugin:
         del cls.capture_events[:-20]
         if data.get("type") == "error":
             diag.error("capture", f"in Discord: {data.get('error')}")
-        cls.capture.wake.set()
+        if data.get("type") in ("need", "started", "status"):
+            cls.capture.touch()
+        else:
+            cls.capture.wake.set()
 
     @classmethod
-    async def _http_overlay(cls, request):
+    def _notify_overlay(cls):
+        for q in list(cls._overlay_queues):
+            try:
+                if q.full():
+                    q.get_nowait()
+                q.put_nowait(True)
+            except Exception:
+                pass
+
+    @classmethod
+    def _overlay_payload(cls):
         s = cls.settings.load()
         voice = (cls.state or {}).get("voice") if cls.ready else None
         media = (cls.state or {}).get("media") or {}
         me_id = ((cls.state or {}).get("user") or {}).get("id")
         mine = next((m for m in (voice or {}).get("members", []) if m["id"] == me_id), None)
-        return json_response({
+        return {
             "messages": _anon(privacy.popups, cls._call_popup() + cls.messages.active_popups()),
             "voice": _anon(privacy.voice, voice),
             "me": {"live": bool(media.get("live")), "muted": bool(mine and mine["muted"]),
@@ -672,9 +782,71 @@ class Plugin:
                          "pip_position": s.get("pip_position", "bottom-right"),
                          "pip_size": _pip_percent(s.get("pip_size")),
                          "pip_fps": s.get("pip_fps", 30)},
-            "pip": ({"seq": cls.pip.get("seq"), "w": cls.pip.get("w"), "h": cls.pip.get("h"), "name": cls.pip.get("name")}
+            "pip": ({"seq": cls.pip.get("seq"), "w": cls.pip.get("w"), "h": cls.pip.get("h"),
+                     "name": privacy.person(cls.pip.get("name")) if privacy.enabled() else cls.pip.get("name")}
                     if cls._pip_fresh() and not cls.pip_paused else None),
-        }, headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
+        }
+
+    @classmethod
+    def _overlay_next_wait(cls, payload):
+        """How long an SSE client can sleep before a message popup expires."""
+        msgs = payload.get("messages") or []
+        ttl = float((payload.get("settings") or {}).get("message_duration") or 8)
+        wait = 15.0
+        for m in msgs:
+            if m.get("sticky"):
+                continue
+            rem = float(m.get("ttl") or ttl) - float(m.get("age") or 0) + 0.15
+            wait = min(wait, max(0.25, rem))
+        if payload.get("pip"):
+            # Re-check pip freshness if frames stop coming in.
+            wait = min(wait, 2.0)
+        return wait
+
+    @classmethod
+    async def _http_overlay(cls, request):
+        cors = {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}
+        if not cls._overlay_authorized(request):
+            return Response(status=403, headers=cors)
+        return json_response(cls._overlay_payload(), headers=cors)
+
+    @classmethod
+    async def _http_overlay_events(cls, request):
+        cors = {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-cache"}
+        if not cls._overlay_authorized(request):
+            return Response(status=403, headers=cors)
+        resp = StreamResponse(
+            status=200,
+            headers={**cors, "Content-Type": "text/event-stream", "Connection": "keep-alive"},
+        )
+        await resp.prepare(request)
+        q = asyncio.Queue(maxsize=4)
+        cls._overlay_queues.add(q)
+        last_sig = None
+
+        def _sig(p):
+            msgs = [{k: v for k, v in m.items() if k != "age"} for m in (p.get("messages") or [])]
+            return json.dumps({**p, "messages": msgs}, sort_keys=True)
+
+        try:
+            while True:
+                payload = cls._overlay_payload()
+                sig = _sig(payload)
+                if sig != last_sig:
+                    last_sig = sig
+                    await resp.write(f"data: {json.dumps(payload)}\n\n".encode("utf-8"))
+                else:
+                    await resp.write(b": keepalive\n\n")
+                wait_s = cls._overlay_next_wait(payload)
+                try:
+                    await asyncio.wait_for(q.get(), timeout=wait_s)
+                except asyncio.TimeoutError:
+                    pass
+        except (asyncio.CancelledError, ConnectionResetError, Exception):
+            pass
+        finally:
+            cls._overlay_queues.discard(q)
+        return resp
 
     # ------------------------------------------------------------ helpers
 
@@ -785,6 +957,7 @@ class Plugin:
         """Hide Usernames: made-up names for friends and servers everywhere."""
         cls.settings.update(hide_names=bool(on))
         privacy.set_enabled(on)
+        cls._notify_overlay()
         await cls._emit_state()
         return bool(on)
 
@@ -905,7 +1078,8 @@ class Plugin:
         if not await cls.overlay.show_notice(seconds):
             return False
         await asyncio.sleep(0.6)  # the gamescope overlay takes a moment to come up
-        cls.messages.notice(title, text, hint="Discordio")
+        cls.messages.notice(title, text, hint="Discordio", ttl=seconds)
+        cls._notify_overlay()
         return True
 
     @classmethod
@@ -926,6 +1100,7 @@ class Plugin:
         ids = [c for c in (channel_ids or []) if c]
         for c in ids:
             cls.messages.mark_read(c)
+        cls._notify_overlay()
         return await cls._req("ack", {"channelIds": ids, "guildId": guild_id}, timeout=15)
 
     @classmethod
@@ -977,7 +1152,7 @@ class Plugin:
 
     @classmethod
     async def get_accounts(cls):
-        return await cls._req("accounts")
+        return _anon(privacy.accounts, await cls._req("accounts"))
 
     @classmethod
     async def switch_account(cls, user_id):
@@ -1002,7 +1177,7 @@ class Plugin:
             for s in res.get("servers") or []:
                 if isinstance(s, dict) and isinstance(s.get("name"), str):
                     diag.remember_private(s["name"])
-        return res
+        return _anon(privacy.emojis, res)
 
     @classmethod
     async def react(cls, channel_id, message_id, emoji, remove=False):
@@ -1015,6 +1190,7 @@ class Plugin:
         full screen in the Discord view, or as a picture-in-picture in the
         in-game overlay while you keep playing."""
         fps = cls.settings.load().get("pip_fps", 30)
+        was_paused = cls.pip_paused
         if player and cls.pip:
             # Full screen over the corner picture: hide the corner one until
             # you're back (end_full_screen), same stream either way.
@@ -1026,36 +1202,50 @@ class Plugin:
             await cls._pretend_visible(True)
         res = await cls._req("watchStream", {"userId": user_id, "overlay": bool(overlay), "fps": fps,
                                              "player": bool(player)}, timeout=15)
-        if overlay and isinstance(res, dict) and not res.get("error"):
+        ok = isinstance(res, dict) and not res.get("error")
+        if overlay and ok:
             cls.pip = {"on": True, "starting": time.time(), "seq": 0, "data": None, "name": res.get("name"),
-                       "user_id": user_id}
+                       "user_id": user_id, "kind": "stream"}
             cls.pip_paused = False
             diag.set("pip", diag.PENDING, "waiting for the stream's video")
         elif overlay:
-            await cls._pretend_visible(False)
+            if not cls.pip:
+                await cls._pretend_visible(False)
+        elif player and ok:
+            if cls.pip and (cls.pip.get("user_id") != user_id or cls.pip.get("kind") == "camera"):
+                cls.pip = None
+                cls.pip_paused = False
+                await cls._pretend_visible(False)
+        elif player:
+            cls.pip_paused = was_paused
         return res
 
     @classmethod
     async def watch_camera(cls, user_id, overlay=False, player=False):
         """Someone's webcam in your call: full screen, or in the overlay."""
         fps = cls.settings.load().get("pip_fps", 30)
+        was_paused = cls.pip_paused
         if player and cls.pip:
             cls.pip_paused = True
         if overlay:
             await cls._pretend_visible(True)
         res = await cls._req("watchCamera", {"userId": user_id, "overlay": bool(overlay), "fps": fps,
                                              "player": bool(player)}, timeout=15)
-        if overlay and isinstance(res, dict) and not res.get("error"):
+        ok = isinstance(res, dict) and not res.get("error")
+        if overlay and ok:
             cls.pip = {"on": True, "starting": time.time(), "seq": 0, "data": None, "name": res.get("name"),
                        "user_id": user_id, "kind": "camera"}
             cls.pip_paused = False
             diag.set("pip", diag.PENDING, "waiting for the camera's video")
         elif overlay:
-            await cls._pretend_visible(False)
-        elif player and isinstance(res, dict) and not res.get("error"):
+            if not cls.pip:
+                await cls._pretend_visible(False)
+        elif player and ok:
             cls.pip = None  # the overlay picture (if any) was replaced
             cls.pip_paused = False
             await cls._pretend_visible(False)
+        elif player:
+            cls.pip_paused = was_paused
         return res
 
     @classmethod
@@ -1102,6 +1292,7 @@ class Plugin:
     async def stop_watching(cls):
         cls.pip = None
         cls.pip_paused = False
+        cls._notify_overlay()
         res = await cls._req("stopWatching", {}, timeout=10)
         await cls._pretend_visible(False)
         return res
@@ -1114,6 +1305,7 @@ class Plugin:
         showing, otherwise stop watching."""
         if cls.pip:
             cls.pip_paused = False
+            cls._notify_overlay()
             return await cls._req("hidePlayer", {}, timeout=10)
         return await cls.stop_watching()
 
@@ -1126,6 +1318,7 @@ class Plugin:
         if not camera and was and was.get("kind") == "camera":
             return
         cls.pip = None
+        cls._notify_overlay()
         await cls._pretend_visible(False)
         await decky.emit("pip", {"on": False, "ended": True, "camera": camera, "name": (was or {}).get("name")})
 
@@ -1162,6 +1355,7 @@ class Plugin:
             pass
         if changes:
             cls.settings.update(**changes)
+            cls._notify_overlay()
         s = cls.settings.load()
         return {"position": s.get("pip_position", "bottom-right"), "size": _pip_percent(s.get("pip_size")),
                 "fps": s.get("pip_fps", 30)}
@@ -1175,26 +1369,42 @@ class Plugin:
         return await cls._req("setStatus", {"status": status, "custom": custom, "emoji": emoji,
                                             "clearAfter": clear_after}, timeout=15)
 
-    # -- Discord page resource use
+    # -- Discord page resource use (measured on demand when Diagnostics is open)
 
     usage_samples = []      # (time, cpu %, js MB), last 10 minutes
 
     @classmethod
+    def _record_usage(cls, u):
+        if not u:
+            return
+        if u.get("cpu") is not None:
+            cls.usage_samples.append((time.time(), u["cpu"], u["js_mb"]))
+            cutoff = time.time() - 600
+            cls.usage_samples = [x for x in cls.usage_samples if x[0] >= cutoff]
+        cpus = [x[1] for x in cls.usage_samples]
+        if cpus:
+            diag.set("page_usage", diag.OK,
+                     f"CPU avg {sum(cpus) / len(cpus):.1f}% (peak {max(cpus):.0f}%), JS memory {u['js_mb']} MB")
+
+    @classmethod
     async def _usage_loop(cls):
+        """Only polls DevTools Performance.getMetrics while Diagnostics is watching."""
         while True:
-            await asyncio.sleep(10)
+            if time.monotonic() >= cls._usage_until:
+                if cls._usage_wake is not None:
+                    cls._usage_wake.clear()
+                    await cls._usage_wake.wait()
+                else:
+                    await asyncio.sleep(5)
+                continue
+            await asyncio.sleep(5)
+            if time.monotonic() >= cls._usage_until:
+                continue
             try:
                 if not cls.view or not cls.ready:
                     continue
                 u = await cls.view.usage()
-                if u.get("cpu") is not None:
-                    cls.usage_samples.append((time.time(), u["cpu"], u["js_mb"]))
-                    cutoff = time.time() - 600
-                    cls.usage_samples = [x for x in cls.usage_samples if x[0] >= cutoff]
-                cpus = [x[1] for x in cls.usage_samples]
-                if cpus:
-                    diag.set("page_usage", diag.OK,
-                             f"CPU avg {sum(cpus) / len(cpus):.1f}% (peak {max(cpus):.0f}%), JS memory {u['js_mb']} MB")
+                cls._record_usage(u)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -1202,8 +1412,12 @@ class Plugin:
 
     @classmethod
     async def get_page_usage(cls):
+        cls._usage_until = time.monotonic() + 60.0
+        if cls._usage_wake is not None:
+            cls._usage_wake.set()
         try:
             now = await cls.view.usage() if cls.view and cls.ready else None
+            cls._record_usage(now)
         except Exception as e:
             return {"error": str(e)}
         cpus = [x[1] for x in cls.usage_samples]
@@ -1240,10 +1454,11 @@ class Plugin:
     @classmethod
     async def get_message_settings(cls):
         s = cls.settings.load()
-        return {"popups": s.get("message_popups", True), "position": s.get("message_position", "top-left"),
-                "duration": s.get("message_duration", 8), "dms": s.get("popup_dms", True),
-                "mentions": s.get("popup_mentions", True), "follow_discord": s.get("popup_follow_discord", True),
-                "muted_guilds": s.get("muted_guilds") or {}, "muted_channels": s.get("muted_channels") or {}}
+        res = {"popups": s.get("message_popups", True), "position": s.get("message_position", "top-left"),
+               "duration": s.get("message_duration", 8), "dms": s.get("popup_dms", True),
+               "mentions": s.get("popup_mentions", True), "follow_discord": s.get("popup_follow_discord", True),
+               "muted_guilds": s.get("muted_guilds") or {}, "muted_channels": s.get("muted_channels") or {}}
+        return _anon(privacy.message_settings, res)
 
     @classmethod
     async def set_message_settings(cls, popups=None, position=None, duration=None, dms=None, mentions=None,
@@ -1263,6 +1478,7 @@ class Plugin:
             pass
         if changes:
             cls.settings.update(**changes)
+            cls._notify_overlay()
         return await cls.get_message_settings()
 
     # -- streaming
@@ -1306,20 +1522,23 @@ class Plugin:
 
     @classmethod
     async def go_live(cls):
-        if not cls.capture.running:
-            return {"ok": False, "error": "the capture helper isn't running yet (see Diagnostics)"}
+        if not await cls.capture.ensure_running(wait_s=8.0):
+            return {"ok": False, "error": "the capture helper didn't start (see Diagnostics)"}
         started = time.time()
         quality = await cls.get_stream_settings()
         # Discord's own Share Screen button, pressed in the hidden view. The
         # view is never shown on screen (that could expose your DMs).
         # 1. Hidden, with the page laid out at full size (DevTools emulation).
+        # Preserve emulation/stealth if PiP is currently relying on them.
         stealth = False
+        keep_pretending = cls.pretending
         try:
-            try:
-                await cls.view.emulate_full_size(True)
-                await asyncio.sleep(0.4)
-            except Exception as e:
-                log.warning(f"Go Live: full-size emulation unavailable: {e}")
+            if not keep_pretending:
+                try:
+                    await cls.view.emulate_full_size(True)
+                    await asyncio.sleep(0.4)
+                except Exception as e:
+                    log.warning(f"Go Live: full-size emulation unavailable: {e}")
             res = await cls._req("goLive", {"quality": quality, "uiOnly": True}, timeout=25)
             if isinstance(res, dict) and "NO_SHARE_BUTTON" in str(res.get("error", "")):
                 # 2. "Visible" to the page but only 1x1 pixel on screen.
@@ -1330,7 +1549,7 @@ class Plugin:
                     await asyncio.sleep(1.0)
                 res = await cls._req("goLive", {"quality": quality, "uiOnly": True}, timeout=25)
         finally:
-            if stealth:
+            if stealth and not cls.pretending:
                 for attempt in range(3):
                     try:
                         await cls.view.stealth_visible(False)
@@ -1341,10 +1560,11 @@ class Plugin:
                         log.warning("Go Live: the Discord view still reports visible, hiding again")
                     except Exception as e:
                         log.warning(f"Go Live: couldn't hide the Discord view again: {e}")
-            try:
-                await cls.view.emulate_full_size(False)
-            except Exception:
-                pass
+            if not cls.pretending:
+                try:
+                    await cls.view.emulate_full_size(False)
+                except Exception:
+                    pass
         if isinstance(res, dict) and "NO_SHARE_BUTTON" in str(res.get("error", "")):
             # 3. Last resort: Discord's stream function plus a stream source.
             res = await cls._req("goLive", {"quality": quality}, timeout=35)
@@ -1396,6 +1616,7 @@ class Plugin:
     @classmethod
     async def set_overlay_hide_perf(cls, on):
         cls.settings.update(overlay_hide_perf=bool(on))
+        cls._notify_overlay()
         return cls.overlay.info()
 
     @classmethod
@@ -1422,6 +1643,7 @@ class Plugin:
             changes["overlay_speakers_only"] = bool(speakers_only)
         if changes:
             cls.settings.update(**changes)
+            cls._notify_overlay()
         return cls.overlay.info()
 
     @classmethod
@@ -1437,6 +1659,7 @@ class Plugin:
             changes["overlay_engine"] = engine
         if changes:
             cls.settings.update(**changes)
+            cls._notify_overlay()
         return cls.overlay.info()
 
     # -- updates
@@ -1581,6 +1804,8 @@ class Plugin:
             return f"allowed, {r.get('played', 0)} played"
 
         async def capture():
+            if not await cls.capture.ensure_running(wait_s=8.0):
+                raise RuntimeError("the capture helper didn't start")
             await cls.capture.refresh()
             st = cls.capture.status
             if not st:
@@ -1616,7 +1841,7 @@ class Plugin:
     @classmethod
     async def export_report(cls, frontend=None):
         """Write everything useful for debugging to a text file in the user's home."""
-        _, _, home = system.session_user(decky)
+        _, uid, gid, home = system.session_user_info(decky)
         path = Path(home) / "discordio-report.txt"
         d = await cls.get_diagnostics()
         lines = [
@@ -1626,7 +1851,7 @@ class Plugin:
             "",
             "== System",
         ]
-        sysinfo = _system_info()
+        sysinfo = await asyncio.get_running_loop().run_in_executor(None, _system_info)
         sysinfo["discordio_update_channel"] = cls.settings.load().get("update_channel", "stable")
         steam = (frontend or {}).pop("steam", None) if isinstance(frontend, dict) else None
         if isinstance(steam, dict):
@@ -1658,12 +1883,23 @@ class Plugin:
         if not d.get("show_private"):
             text = ("Names and Discord IDs are hidden (<name>, <id>). Turn on \"Show names in diagnostics\"\n"
                     "in Discordio's Diagnostics to include them.\n\n" + diag.redact_text(text))
-        path.write_text(text)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, 0o600)
         try:
-            uid = system.session_user(decky)[1]
-            os.chown(path, uid, uid)
-        except Exception:
-            pass
+            f = os.fdopen(fd, "w", encoding="utf-8")
+            fd = -1
+            with f:
+                f.write(text)
+            try:
+                os.chown(path, uid, gid)
+            except OSError:
+                pass
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         log.info(f"Report written to {path}")
         return str(path)
 

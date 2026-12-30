@@ -34,14 +34,14 @@ def _hash(s):
 
 
 def person(name):
-    if not name:
+    if not isinstance(name, str) or not name:
         return name
     h = _hash("p:" + name)
     return f"{ADJ[h % len(ADJ)]} {ANIMALS[(h // 97) % len(ANIMALS)]}"
 
 
 def server(name):
-    if not name:
+    if not isinstance(name, str) or not name:
         return name
     h = _hash("s:" + name)
     return f"{ADJ[(h // 7) % len(ADJ)]} {PLACES[(h // 131) % len(PLACES)]}"
@@ -55,7 +55,7 @@ _CHAN_DOT = re.compile(r"^(#.+) · (.+)$")
 def channel_label(label, is_dm=None):
     """'#general in Server' / '#general (Server)' -> server swapped; a DM's
     label (people's names) -> made-up names."""
-    if not label:
+    if not isinstance(label, str) or not label:
         return label
     for rx, fmt in ((_CHAN_IN, "{} in {}"), (_CHAN_PAREN, "{} ({})"), (_CHAN_DOT, "{} · {}")):
         m = rx.match(label)
@@ -68,6 +68,14 @@ def channel_label(label, is_dm=None):
     return ", ".join(person(n.strip()) for n in label.split(","))
 
 
+def voice_channel_name(name):
+    """Anonymize a voice channel name for Streamer Mode."""
+    if not isinstance(name, str) or not name:
+        return name
+    h = _hash("vc:" + name)
+    return f"{ADJ[(h // 11) % len(ADJ)]} Room"
+
+
 def _member(m):
     if isinstance(m, dict) and m.get("name"):
         m["name"] = person(m["name"])
@@ -78,9 +86,17 @@ def friends(lst):
     for f in lst or []:
         if isinstance(f, dict):
             f["name"] = person(f.get("name"))
+            if "username" in f:
+                f["username"] = None
             v = f.get("voice")
-            if isinstance(v, dict) and v.get("guild_name"):
-                v["guild_name"] = server(v["guild_name"])
+            if isinstance(v, dict):
+                if v.get("guild_name"):
+                    v["guild_name"] = server(v["guild_name"])
+                if v.get("channel_name"):
+                    v["channel_name"] = (
+                        voice_channel_name(v["channel_name"]) if v.get("guild_id") or v.get("guild_name")
+                        else channel_label(v["channel_name"])
+                    )
     return lst
 
 
@@ -95,9 +111,12 @@ def voice(v):
     if isinstance(v, dict):
         if v.get("guild_name"):
             v["guild_name"] = server(v["guild_name"])
-        if v.get("channel_name") and not v.get("guild_id"):
-            # A DM call's "channel" is the other person's name.
-            v["channel_name"] = channel_label(v["channel_name"])
+        if v.get("channel_name"):
+            if not v.get("guild_id"):
+                # A DM call's "channel" is the other person's name.
+                v["channel_name"] = channel_label(v["channel_name"])
+            else:
+                v["channel_name"] = voice_channel_name(v["channel_name"])
         for m in v.get("members") or v.get("users") or []:
             if not (isinstance(m, dict) and v.get("me") and m.get("id") == v.get("me")):
                 _member(m)
@@ -106,8 +125,11 @@ def voice(v):
 
 def voice_channels(lst):
     for ch in lst or []:
-        for m in (ch or {}).get("members") or []:
-            _member(m)
+        if isinstance(ch, dict):
+            if ch.get("name"):
+                ch["name"] = voice_channel_name(ch["name"])
+            for m in ch.get("members") or []:
+                _member(m)
     return lst
 
 
@@ -163,8 +185,46 @@ def call(c):
 
 def popups(lst):
     for p in lst or []:
+        if not isinstance(p, dict):
+            continue
         if p.get("kind") == "call" or p.get("channel_id"):
             p["name"] = person(p.get("name"))
-            if p.get("context"):
-                p["context"] = channel_label(p["context"], False) if p["context"].startswith("#") else server(p["context"])
+            ctx = p.get("context")
+            if isinstance(ctx, str) and ctx:
+                p["context"] = channel_label(ctx, False) if ctx.startswith("#") else server(ctx)
     return lst
+
+
+def accounts(res):
+    if not isinstance(res, dict):
+        return res
+    me = res.get("me")
+    if isinstance(me, dict):
+        me["name"] = person(me.get("name"))
+        if "handle" in me:
+            me["handle"] = None
+    for a in res.get("accounts") or []:
+        if isinstance(a, dict):
+            a["name"] = person(a.get("name"))
+            if "handle" in a:
+                a["handle"] = None
+    return res
+
+
+def emojis(res):
+    if not isinstance(res, dict):
+        return res
+    for s in res.get("servers") or []:
+        if isinstance(s, dict) and s.get("name"):
+            s["name"] = server(s["name"])
+    return res
+
+
+def message_settings(res):
+    if not isinstance(res, dict):
+        return res
+    if isinstance(res.get("muted_guilds"), dict):
+        res["muted_guilds"] = {k: server(v) for k, v in res["muted_guilds"].items()}
+    if isinstance(res.get("muted_channels"), dict):
+        res["muted_channels"] = {k: channel_label(v) for k, v in res["muted_channels"].items()}
+    return res

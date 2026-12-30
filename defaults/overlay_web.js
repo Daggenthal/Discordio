@@ -9,9 +9,20 @@
 // Idempotent: running it again just updates settings. window.__discordioOverlayStop()
 // removes it.
 (() => {
-    const STATE_URL = "http://127.0.0.1:65123/overlay";
-    if (window.__discordioOverlay) return "already running";
+    const cfg = window.__DISCORDIO_OVERLAY_CFG || {};
+    const makeUrls = (c) => {
+        const base = String((c && c.stateUrl) || "http://127.0.0.1:65123/overlay").replace(/\/$/, "");
+        const qs = c && c.token ? `?token=${encodeURIComponent(c.token)}` : "";
+        return { stateUrl: base + qs, eventsUrl: base + "/events" + qs, pipUrl: base + "/pip.jpg" + qs };
+    };
+    if (window.__discordioOverlay) {
+        if (typeof window.__discordioOverlayUpdate === "function") {
+            window.__discordioOverlayUpdate(makeUrls(cfg));
+        }
+        return "already running";
+    }
     window.__discordioOverlay = true;
+    let urls = makeUrls(cfg);
 
     const style = document.createElement("style");
     style.id = "discordio-overlay-style";
@@ -123,19 +134,20 @@
         }
     };
 
-    const PIP_W = { small: 280, normal: 380, large: 520 };
+    let pipHasFrame = false;
     const renderPip = (state) => {
         const settings = (state && state.settings) || {};
         const pip = state && state.pip;
         if (!pip || settings.overlay_engine_active !== "steam") {
             pipRoot.hidden = true;
             pipSeq = null;
+            pipHasFrame = false;
             return;
         }
         pipRoot.hidden = false;
         // Fit a 16:9 box (380 x 214 at 100 %) scaled by the size setting.
         const pct = Math.max(10, Math.min(300, Number(settings.pip_size) || 100)) / 100;
-        const aspect = pipCanvas.width && pipCanvas.height ? pipCanvas.width / pipCanvas.height : 16 / 9;
+        const aspect = pipHasFrame && pipCanvas.width && pipCanvas.height ? pipCanvas.width / pipCanvas.height : 16 / 9;
         pipRoot.style.width = Math.min(380 * pct, 214 * pct * aspect) + "px";
         place(pipRoot, settings.pip_position || "bottom-right");
         pipRoot.querySelector(".dio-pip-name").textContent = pip.name || "";
@@ -152,19 +164,29 @@
         try {
             while (!stopped && !pipRoot.hidden) {
                 const t0 = performance.now();
+                let failed = false;
                 try {
-                    const r = await fetch(STATE_URL.replace(/\/$/, "") + "/pip.jpg", { cache: "no-store" });
+                    const r = await fetch(urls.pipUrl, { cache: "no-store" });
                     const seq = r.headers.get("X-Seq");
                     if (r.ok && seq !== pipSeq) {
                         pipSeq = seq;
                         const bmp = await createImageBitmap(await r.blob());
-                        if (pipCanvas.width !== bmp.width) pipCanvas.width = bmp.width;
-                        if (pipCanvas.height !== bmp.height) pipCanvas.height = bmp.height;
-                        pipCanvas.getContext("2d").drawImage(bmp, 0, 0);
-                        bmp.close();
+                        try {
+                            if (pipCanvas.width !== bmp.width) pipCanvas.width = bmp.width;
+                            if (pipCanvas.height !== bmp.height) pipCanvas.height = bmp.height;
+                            pipCanvas.getContext("2d").drawImage(bmp, 0, 0);
+                            pipHasFrame = true;
+                        } finally {
+                            bmp.close();
+                        }
+                    } else if (!r.ok) {
+                        failed = true;
                     }
-                } catch (_) { }
-                await new Promise((res) => setTimeout(res, Math.max(0, 1000 / pipFps - (performance.now() - t0))));
+                } catch (_) {
+                    failed = true;
+                }
+                const delay = failed ? 250 : Math.max(0, 1000 / pipFps - (performance.now() - t0));
+                await new Promise((res) => setTimeout(res, delay));
             }
         } finally { pipLoop = null; }
     };
@@ -212,7 +234,9 @@
         }
 
         const seen = new Set();
-        for (const m of voice.members || []) {
+        const members = voice.members || [];
+        let cursor = root.querySelector(".dio-head");
+        for (const m of members) {
             seen.add(m.id);
             let row = rows.get(m.id);
             if (!row) {
@@ -221,7 +245,11 @@
                 row.innerHTML = '<img class="dio-av"><div class="dio-name"></div><span class="dio-status"></span>';
                 rows.set(m.id, row);
             }
-            root.appendChild(row); // keeps member order
+            const expectedNext = cursor ? cursor.nextSibling : root.firstChild;
+            if (row !== expectedNext) {
+                root.insertBefore(row, expectedNext);
+            }
+            cursor = row;
             const img = row.querySelector(".dio-av");
             const src = m.avatar || "";
             if (img.getAttribute("src") !== src) { if (src) img.setAttribute("src", src); else img.removeAttribute("src"); }
@@ -243,29 +271,50 @@
         }
     };
 
-    let stopped = false, busy = false;
-    const timer = setInterval(async () => {
-        if (busy || stopped) return;
-        busy = true;
+    let stopped = false, es = null, retryTimer = null;
+    const closeStream = () => {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+        if (es) { try { es.close(); } catch (_) { } es = null; }
+    };
+    const connectStream = () => {
+        if (stopped) return;
+        closeStream();
         try {
-            const r = await fetch(STATE_URL, { cache: "no-store" });
-            render(r.ok ? await r.json() : null);
+            es = new EventSource(urls.eventsUrl);
+            es.onmessage = (ev) => {
+                if (stopped) return;
+                try { render(JSON.parse(ev.data)); } catch (_) { }
+            };
+            es.onerror = () => {
+                closeStream();
+                if (!stopped) {
+                    render(null);
+                    retryTimer = setTimeout(connectStream, 1500);
+                }
+            };
         } catch (_) {
-            render(null);
-        } finally {
-            busy = false;
+            if (!stopped) retryTimer = setTimeout(connectStream, 1500);
         }
-    }, 120);
+    };
+    window.__discordioOverlayUpdate = (next) => {
+        if (next && next.eventsUrl && next.eventsUrl !== urls.eventsUrl) {
+            urls = next;
+            connectStream();
+        }
+    };
+    connectStream();
 
     window.__discordioOverlayStop = () => {
         stopped = true;
-        clearInterval(timer);
+        closeStream();
         root.remove();
         msgRoot.remove();
         pipRoot.remove();
         style.remove();
         delete window.__discordioOverlay;
         delete window.__discordioOverlayStop;
+        delete window.__discordioOverlayUpdate;
         return "stopped";
     };
     return "started";

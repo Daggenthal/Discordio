@@ -16,12 +16,8 @@ from aiohttp import ClientSession, ClientTimeout  # type: ignore
 from . import diag
 from .vencord import ssl_context
 
-# GitHub lists releases with the "latest" one first, then by tag name as
-# text, so build-100 sorts below build-99 and fell outside a short list.
-# Ask for a full page, pick the highest build number, then look a few build
-# numbers further directly (one small request each, normally just one).
-RELEASES_API = "https://api.github.com/repos/Daggenthal/Discordio/releases?per_page=100"
-TAG_API = "https://api.github.com/repos/Daggenthal/Discordio/releases/tags/build-{n}"
+RELEASES_API = "https://api.github.com/repos/Daggenthal/Discordio/releases?per_page=100&page={page}"
+LATEST_API = "https://api.github.com/repos/Daggenthal/Discordio/releases/latest"
 
 
 def build_number(version):
@@ -33,25 +29,30 @@ def build_number(version):
 async def check(current, channel="stable"):
     channel = "beta" if channel == "beta" else "stable"
     info = {"current": current, "current_build": build_number(current), "available": False, "channel": channel}
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "Discordio"}
+    releases = []
     try:
         async with ClientSession(timeout=ClientTimeout(total=15)) as s:
-            async with s.get(RELEASES_API, ssl=ssl_context(),
-                             headers={"Accept": "application/vnd.github+json", "User-Agent": "Discordio"}) as r:
-                if r.status != 200:
-                    info["error"] = f"GitHub returned HTTP {r.status}"
-                    diag.set("updates", diag.WARN, info["error"])
-                    return info
-                releases = await r.json()
-            # Newer builds than the highest one listed, if any.
-            listed = max((build_number(x.get("tag_name", "")) for x in releases), default=0)
-            n = listed
-            for _ in range(10):
-                n += 1
-                async with s.get(TAG_API.format(n=n), ssl=ssl_context(),
-                                 headers={"Accept": "application/vnd.github+json", "User-Agent": "Discordio"}) as t:
-                    if t.status != 200:
+            for page in (1, 2):
+                async with s.get(RELEASES_API.format(page=page), ssl=ssl_context(), headers=headers) as r:
+                    if r.status != 200:
+                        if page == 1:
+                            info["error"] = f"GitHub returned HTTP {r.status}"
+                            diag.set("updates", diag.WARN, info["error"])
+                            return info
                         break
-                    releases.append(await t.json())
+                    chunk = await r.json()
+                    if not isinstance(chunk, list):
+                        break
+                    releases.extend(chunk)
+                    if len(chunk) < 100:
+                        break
+            if channel == "stable":
+                async with s.get(LATEST_API, ssl=ssl_context(), headers=headers) as r:
+                    if r.status == 200:
+                        latest_rel = await r.json()
+                        if isinstance(latest_rel, dict):
+                            releases.append(latest_rel)
     except Exception as e:
         info["error"] = f"{type(e).__name__}: {e}"
         diag.set("updates", diag.WARN, f"couldn't check: {info['error']}")
@@ -71,7 +72,7 @@ async def check(current, channel="stable"):
         n, rel, asset = best
         info.update(latest=rel.get("name") or rel.get("tag_name"), latest_build=n, version=f"build.{n}",
                     url=asset["browser_download_url"], notes=(rel.get("body") or "")[:400],
-                    available=n > info["current_build"])
+                    available=(info["current_build"] > 0 and n > info["current_build"]))
     if not best and channel == "stable":
         info["note"] = "no stable release yet; the beta channel has the latest builds"
     diag.set("updates", diag.OK,

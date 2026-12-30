@@ -14,6 +14,7 @@ class Messages:
         self.settings = settings
         self.conversations = {}  # channel_id -> conversation
         self.popups = []         # newest last
+        self._notice_seq = 0
 
     def add(self, m, popup=True):
         now = time.time()
@@ -45,37 +46,60 @@ class Messages:
         self.popups.append({
             "id": m.get("id") or f"{cid}-{now}",
             "channel_id": cid,
+            "kind": "message",
             "name": author.get("name") or "Someone",
             "avatar": author.get("avatar"),
             "context": "" if m.get("is_dm") else (m.get("channel_label") or ""),
-            "text": (m.get("text") or "")[:300],
+            "text": str(m.get("text") or "")[:300],
             "shown_at": now,
         })
         del self.popups[:-MAX_POPUPS]
 
-    def notice(self, title, text, hint=""):
+    def notice(self, title, text, hint="", ttl=None):
         """A Discordio message (not from Discord) shown like a message popup."""
         now = time.time()
-        self.popups.append({"id": f"notice-{now}", "channel_id": None, "name": title, "avatar": None,
-                            "context": "", "text": text[:300], "hint": hint, "shown_at": now})
+        self._notice_seq += 1
+        self.popups.append({
+            "id": f"notice-{now}-{self._notice_seq}",
+            "channel_id": None,
+            "kind": "notice",
+            "name": str(title or "Discordio"),
+            "avatar": None,
+            "context": "",
+            "text": str(text or "")[:300],
+            "hint": str(hint or ""),
+            "shown_at": now,
+            "ttl": int(ttl) if ttl is not None else None,
+        })
         del self.popups[:-MAX_POPUPS]
 
     def active_popups(self):
         s = self.settings.load()
-        if not s.get("message_popups", True):
-            return []
-        ttl = int(s.get("message_duration", 8))
+        show_messages = bool(s.get("message_popups", True))
+        default_ttl = int(s.get("message_duration", 8))
         now = time.time()
-        self.popups = [p for p in self.popups if now - p["shown_at"] < ttl]
-        return [{**p, "age": round(now - p["shown_at"], 2)} for p in self.popups]
+        alive = []
+        for p in self.popups:
+            ttl = p.get("ttl") or default_ttl
+            if now - p["shown_at"] < ttl:
+                alive.append(p)
+        self.popups = alive
+        out = []
+        for p in self.popups:
+            if p.get("kind") != "notice" and not show_messages:
+                continue
+            out.append({**p, "age": round(now - p["shown_at"], 2)})
+        return out
 
     def list(self):
         return sorted(self.conversations.values(), key=lambda c: c["updated"], reverse=True)
 
     def mark_read(self, channel_id):
+        if not channel_id:
+            return
         if channel_id in self.conversations:
             self.conversations[channel_id]["unread"] = 0
-        self.popups = [p for p in self.popups if p["channel_id"] != channel_id]
+        self.popups = [p for p in self.popups if p.get("channel_id") != channel_id]
 
     def unread(self):
         return sum(c.get("unread", 0) for c in self.conversations.values())

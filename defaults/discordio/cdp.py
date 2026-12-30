@@ -44,41 +44,55 @@ class Target:
         self.id = info.get("id")
         self.title = info.get("title", "")
         self.url = info.get("url", "")
-        self.ws_url = info["webSocketDebuggerUrl"]
+        self.ws_url = info.get("webSocketDebuggerUrl")
+        if not self.ws_url:
+            raise CDPError(f"CDP target {self.title or self.id!r} has no webSocketDebuggerUrl")
         self._session = None
         self._ws = None
         self._reader = None
+        self._connect_lock = asyncio.Lock()
         self._next_id = 0
         self._pending = {}
         self._event_handlers = []
 
     @property
     def connected(self):
-        return self._ws is not None and not self._ws.closed
+        return (self._ws is not None and not self._ws.closed
+                and self._reader is not None and not self._reader.done())
 
     async def connect(self, timeout=5):
-        if self.connected:
+        async with self._connect_lock:
+            if self.connected:
+                return self
+            await self.close()
+            session = ClientSession()
+            try:
+                ws = await session.ws_connect(self.ws_url, timeout=timeout, max_msg_size=0)
+            except Exception:
+                await session.close()
+                raise
+            self._session = session
+            self._ws = ws
+            self._reader = asyncio.get_running_loop().create_task(self._read())
             return self
-        self._session = ClientSession()
-        try:
-            self._ws = await self._session.ws_connect(self.ws_url, timeout=timeout, max_msg_size=0)
-        except Exception:
-            await self._session.close()
-            self._session = None
-            raise
-        self._reader = asyncio.get_running_loop().create_task(self._read())
-        return self
 
     async def close(self):
-        if self._reader:
-            self._reader.cancel()
-            self._reader = None
-        if self._ws is not None:
-            await self._ws.close()
-            self._ws = None
-        if self._session is not None:
-            await self._session.close()
-            self._session = None
+        reader, self._reader = self._reader, None
+        ws, self._ws = self._ws, None
+        session, self._session = self._session, None
+        if reader and not reader.done():
+            reader.cancel()
+        try:
+            if ws is not None:
+                await ws.close()
+        except Exception:
+            pass
+        finally:
+            if session is not None:
+                try:
+                    await session.close()
+                except Exception:
+                    pass
         self._fail_pending(CDPError("connection closed"))
 
     def on_event(self, fn):
@@ -91,8 +105,9 @@ class Target:
         self._pending.clear()
 
     async def _read(self):
+        ws = self._ws
         try:
-            async for msg in self._ws:
+            async for msg in ws:
                 if msg.type != WSMsgType.TEXT:
                     continue
                 data = json.loads(msg.data)
@@ -112,13 +127,26 @@ class Target:
             pass
         finally:
             self._fail_pending(CDPError("connection lost"))
-            # Steam went away (e.g. Game Mode restarting): release the HTTP
-            # session too, or aiohttp warns about it being left open.
-            if self._ws is not None and self._ws.closed:
+            # Always detach & release resources if this reader exits so send()
+            # never hangs on a dead connection.
+            if self._ws is ws:
                 self._ws = None
                 session, self._session = self._session, None
-                if session is not None:
-                    asyncio.get_running_loop().create_task(session.close())
+                async def _cleanup(w=ws, s=session):
+                    try:
+                        if w is not None and not w.closed:
+                            await w.close()
+                    except Exception:
+                        pass
+                    try:
+                        if s is not None:
+                            await s.close()
+                    except Exception:
+                        pass
+                try:
+                    asyncio.get_running_loop().create_task(_cleanup())
+                except RuntimeError:
+                    pass
 
     async def send(self, method, params=None, timeout=10):
         if not self.connected:
@@ -127,7 +155,11 @@ class Target:
         mid = self._next_id
         fut = asyncio.get_running_loop().create_future()
         self._pending[mid] = fut
-        await self._ws.send_json({"id": mid, "method": method, "params": params or {}})
+        try:
+            await self._ws.send_json({"id": mid, "method": method, "params": params or {}})
+        except Exception as e:
+            self._pending.pop(mid, None)
+            raise CDPError(f"{method} send failed: {e}") from e
         try:
             data = await asyncio.wait_for(fut, timeout)
         except asyncio.TimeoutError:

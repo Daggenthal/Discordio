@@ -23,15 +23,19 @@ Started by the plugin backend; exits when the backend goes away.
 
 import asyncio
 import ctypes
+import fcntl
+import hmac
 import json
 import logging
 import os
+import re
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from urllib.parse import urlparse
 
 import gi
 
@@ -39,9 +43,13 @@ gi.require_version("Gst", "1.0")
 from gi.repository import Gst  # noqa: E402
 
 PORT = int(os.environ.get("DISCORDIO_CAPTURE_PORT", "65124"))
+CAPTURE_TOKEN = os.environ.get("DISCORDIO_CAPTURE_TOKEN", "")
 SETTINGS = os.environ.get("DISCORDIO_SETTINGS", "")
 MY_LIBS = os.environ.get("DISCORDIO_LIBS", "system")
 TEST_SOURCE = os.environ.get("DISCORDIO_TEST_SRC")
+ALLOWED_ORIGINS = {"discord.com", "ptb.discord.com", "canary.discord.com"}
+SAFE_GST_TOKEN = re.compile(r"^[A-Za-z0-9._:@/-]+$")
+MAX_WS_MESSAGE_BYTES = 1024 * 1024
 # How to read gamescope's PipeWire feed:
 #   target / path   address the node by object serial or by id
 #   +raw            ask for frames in normal memory
@@ -68,7 +76,8 @@ def die_with_parent():
 def load_settings():
     try:
         with open(SETTINGS) as f:
-            return json.load(f)
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
@@ -76,15 +85,36 @@ def load_settings():
 def save_settings(**changes):
     if not SETTINGS:
         return
-    s = load_settings()
-    s.update(changes)
-    tmp = SETTINGS + ".tmp"
+    settings_dir = os.path.dirname(SETTINGS) or "."
+    lock_path = os.path.join(settings_dir, "settings.lock")
     try:
-        with open(tmp, "w") as f:
-            json.dump(s, f, indent=2)
-        os.replace(tmp, SETTINGS)
+        with open(lock_path, "a+") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                s = load_settings()
+                s.update(changes)
+                fd, tmp = tempfile.mkstemp(prefix=".settings-", suffix=".tmp", dir=settings_dir)
+                try:
+                    with os.fdopen(fd, "w") as f:
+                        json.dump(s, f, indent=2)
+                    os.replace(tmp, SETTINGS)
+                except Exception:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                    raise
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
     except Exception as e:
         log.warning(f"could not save settings: {e}")
+
+
+def _clean_sys_env():
+    """Environment without bundled GStreamer/LD_LIBRARY_PATH so system tools (pw-dump, pactl) work cleanly."""
+    return {k: v for k, v in os.environ.items()
+            if k not in ("LD_LIBRARY_PATH", "GST_PLUGIN_PATH", "GST_PLUGIN_PATH_1_0",
+                         "GST_PLUGIN_SYSTEM_PATH", "GST_PLUGIN_SYSTEM_PATH_1_0", "GI_TYPELIB_PATH")}
 
 
 # ------------------------------------------------------------------ sources
@@ -97,7 +127,7 @@ def find_node(max_age=5):
     global _node_cache
     if time.monotonic() - _node_cache[0] < max_age:
         return _node_cache[1], _node_cache[2]
-    env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "GST_PLUGIN_PATH", "GI_TYPELIB_PATH")}
+    env = _clean_sys_env()
     nodes = []
     try:
         out = subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=5, env=env).stdout
@@ -121,6 +151,8 @@ def find_node(max_age=5):
 def build_source(variant, node):
     if variant == "test":
         return TEST_SOURCE
+    if variant not in VARIANTS:
+        raise RuntimeError(f"unknown capture variant: {variant}")
     el = Gst.ElementFactory.make("pipewiresrc", None)
     if el is None:
         raise RuntimeError("GStreamer's pipewiresrc element is missing")
@@ -131,10 +163,13 @@ def build_source(variant, node):
     if has("always-copy"):
         src += " always-copy=true"
     if node:
-        if variant.startswith("target") and has("target-object"):
-            src += f' target-object="{node.get("serial") or node["name"]}"'
-        else:
-            src += f" path={node['id']}"
+        target = node.get("serial") or node.get("name")
+        target_str = str(target) if target is not None else ""
+        node_id = node.get("id")
+        if variant.startswith("target") and has("target-object") and target_str and SAFE_GST_TOKEN.match(target_str):
+            src += f' target-object="{target_str}"'
+        elif node_id is not None and str(node_id).isdigit():
+            src += f" path={int(node_id)}"
     if variant.endswith("+raw"):
         src += " ! video/x-raw"  # frames in normal memory, not GPU buffers
     elif variant.endswith("+va"):
@@ -164,10 +199,13 @@ def audio_source():
     """
     if os.environ.get("DISCORDIO_TEST_AUDIO"):
         return os.environ["DISCORDIO_TEST_AUDIO"]
+    env = _clean_sys_env()
     try:
-        if subprocess.run(["pactl", "info"], capture_output=True, timeout=3).returncode == 0:
-            sink = subprocess.run(["pactl", "get-default-sink"], capture_output=True, text=True, timeout=3).stdout.strip()
-            return f'pulsesrc device="{sink}.monitor"' if sink else 'pulsesrc device="@DEFAULT_MONITOR@"'
+        if subprocess.run(["pactl", "info"], capture_output=True, timeout=3, env=env).returncode == 0:
+            sink = subprocess.run(["pactl", "get-default-sink"], capture_output=True, text=True, timeout=3, env=env).stdout.strip()
+            if sink and SAFE_GST_TOKEN.match(sink):
+                return f'pulsesrc device="{sink}.monitor"'
+            return 'pulsesrc device="@DEFAULT_MONITOR@"'
     except Exception:
         pass
     log.warning("sound server not reachable: streaming without game audio")
@@ -221,6 +259,89 @@ def explain_missing(names):
             gone = unresolved_libs(path)
             if gone:
                 out[name] += f" (all missing libraries: {', '.join(gone)})"
+    return out
+
+
+def available_hw_encoders():
+    """Hardware video encoders present in this GStreamer environment, fastest first."""
+    found = []
+    has_h264_pay = Gst.ElementFactory.find("rtph264pay") is not None and Gst.ElementFactory.find("h264parse") is not None
+    if Gst.ElementFactory.find("vavp8enc") is not None:
+        found.append("vavp8enc")
+    if Gst.ElementFactory.find("vaapivp8enc") is not None:
+        found.append("vaapivp8enc")
+    if has_h264_pay:
+        for name in ("vah264enc", "vah264lpenc", "vaapih264enc"):
+            if Gst.ElementFactory.find(name) is not None:
+                found.append(name)
+        if Gst.ElementFactory.find("vulkanh264enc") is not None and Gst.ElementFactory.find("vulkanupload") is not None:
+            found.append("vulkanh264enc")
+    return found
+
+
+def video_encoder_candidates(video_pts, bitrate, fps):
+    """
+    Ordered list of (encoder_name, pipeline_fragment) candidates for Go Live.
+    Prefers GPU hardware encoders (VA-API VP8/H.264, Vulkan H.264 on AMD RADV)
+    to avoid stealing CPU cores from the running game, falling back to vp8enc.
+    """
+    kbps = max(500, int(bitrate // 1000))
+    keyint = max(15, int(fps * 2))
+    out = []
+    vp8_pt = video_pts.get("VP8")
+    h264_pt = video_pts.get("H264")
+    has_h264_pay = Gst.ElementFactory.find("rtph264pay") is not None and Gst.ElementFactory.find("h264parse") is not None
+
+    if vp8_pt is not None:
+        if Gst.ElementFactory.find("vavp8enc") is not None:
+            out.append((
+                "vavp8enc",
+                f"videoconvert ! video/x-raw,format=NV12 ! vavp8enc rate-control=cbr bitrate={kbps} key-int-max={keyint} ! "
+                f"rtpvp8pay picture-id-mode=15-bit ! queue ! application/x-rtp,media=video,encoding-name=VP8,payload={vp8_pt} ! send."
+            ))
+        if Gst.ElementFactory.find("vaapivp8enc") is not None:
+            out.append((
+                "vaapivp8enc",
+                f"videoconvert ! video/x-raw,format=NV12 ! vaapivp8enc rate-control=cbr bitrate={kbps} keyframe-period={keyint} ! "
+                f"rtpvp8pay picture-id-mode=15-bit ! queue ! application/x-rtp,media=video,encoding-name=VP8,payload={vp8_pt} ! send."
+            ))
+
+    if h264_pt is not None and has_h264_pay:
+        for name in ("vah264enc", "vah264lpenc"):
+            if Gst.ElementFactory.find(name) is not None:
+                out.append((
+                    name,
+                    f"videoconvert ! video/x-raw,format=NV12 ! {name} rate-control=cbr bitrate={kbps} key-int-max={keyint} b-frames=0 ! "
+                    f"video/x-h264,profile=constrained-baseline ! h264parse ! "
+                    f"rtph264pay config-interval=-1 aggregate-mode=zero-latency ! queue ! "
+                    f"application/x-rtp,media=video,encoding-name=H264,payload={h264_pt} ! send."
+                ))
+        if Gst.ElementFactory.find("vaapih264enc") is not None:
+            out.append((
+                "vaapih264enc",
+                f"videoconvert ! video/x-raw,format=NV12 ! vaapih264enc rate-control=cbr bitrate={kbps} keyframe-period={keyint} max-bframes=0 ! "
+                f"video/x-h264,profile=constrained-baseline ! h264parse ! "
+                f"rtph264pay config-interval=-1 aggregate-mode=zero-latency ! queue ! "
+                f"application/x-rtp,media=video,encoding-name=H264,payload={h264_pt} ! send."
+            ))
+        if Gst.ElementFactory.find("vulkanh264enc") is not None and Gst.ElementFactory.find("vulkanupload") is not None:
+            out.append((
+                "vulkanh264enc",
+                f"videoconvert ! video/x-raw,format=NV12 ! vulkanupload ! "
+                f"vulkanh264enc rate-control=cbr bitrate={kbps} idr-period={keyint} b-frames=0 ! "
+                f"video/x-h264,profile=constrained-baseline ! h264parse ! "
+                f"rtph264pay config-interval=-1 aggregate-mode=zero-latency ! queue ! "
+                f"application/x-rtp,media=video,encoding-name=H264,payload={h264_pt} ! send."
+            ))
+
+    if vp8_pt is not None:
+        threads = max(2, min(8, (os.cpu_count() or 4) // 2))
+        out.append((
+            "vp8enc",
+            f"vp8enc deadline=1 cpu-used=8 threads={threads} "
+            f"end-usage=cbr target-bitrate={bitrate} keyframe-max-dist={keyint} error-resilient=partitions lag-in-frames=0 ! "
+            f"rtpvp8pay picture-id-mode=15-bit ! queue ! application/x-rtp,media=video,encoding-name=VP8,payload={vp8_pt} ! send."
+        ))
     return out
 
 
@@ -291,8 +412,14 @@ def child_grab(variant, node_json, out_path, timeout_s=4):
         quit_after_teardown(pipe, 1)
     buf = sample.get_buffer()
     ok, info = buf.map(Gst.MapFlags.READ)
-    with open(out_path, "wb") as f:
-        f.write(bytes(info.data))
+    if not ok:
+        print("failed to map video buffer", file=sys.stderr, flush=True)
+        quit_after_teardown(pipe, 1)
+    try:
+        with open(out_path, "wb") as f:
+            f.write(bytes(info.data))
+    finally:
+        buf.unmap(info)
     quit_after_teardown(pipe, 0)
 
 
@@ -322,6 +449,10 @@ async def grab(variant, libs, node, timeout_s=7):
         return None, lines[-1] if lines else f"exit {proc.returncode}"
     except asyncio.TimeoutError:
         proc.kill()
+        try:
+            await asyncio.wait_for(proc.wait(), 2)
+        except asyncio.TimeoutError:
+            pass
         return None, "hung: the source never delivered a frame"
     finally:
         try:
@@ -441,7 +572,9 @@ class Tap:
 
     def _start_locked(self, key):
         variant, libs, node_id, width, height, fps = key
-        node = None if TEST_SOURCE else find_node(0)[0]
+        node = None if TEST_SOURCE else (find_node(0)[0] or ({"id": node_id} if node_id is not None else None))
+        if not TEST_SOURCE and node is None:
+            raise RuntimeError("gamescope's video feed isn't in PipeWire")
         self.error = None
         self.frames = 0
         self.last_frame = 0.0
@@ -449,20 +582,40 @@ class Tap:
         self.started = time.time()
         self.connects += 1
         log.info(f"connecting to gamescope's feed: {variant} via {libs} GStreamer, {width}x{height}@{fps}")
-        self.proc = subprocess.Popen(
+        proc = subprocess.Popen(
             [sys.executable, os.path.abspath(__file__), "--feed", variant, json.dumps(node),
              str(width), str(height), str(fps)],
             env=env_for(libs), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
-        threading.Thread(target=self._read_log, args=(self.proc,), daemon=True).start()
-        parse = "rawvideoparse" if Gst.ElementFactory.find("rawvideoparse") else "videoparse"
-        self.pipe = Gst.parse_launch(
-            f"fdsrc fd={self.proc.stdout.fileno()} blocksize={width * height * 3 // 2} ! "
-            f"{parse} format=i420 width={width} height={height} framerate={fps}/1 ! "
-            "appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false"
-        )
-        self.pipe.get_by_name("sink").connect("new-sample", self._on_sample)
-        self.pipe.set_state(Gst.State.PLAYING)
+        threading.Thread(target=self._read_log, args=(proc,), daemon=True).start()
+        try:
+            parse = "rawvideoparse" if Gst.ElementFactory.find("rawvideoparse") else "videoparse"
+            pipe = Gst.parse_launch(
+                f"fdsrc fd={proc.stdout.fileno()} blocksize={width * height * 3 // 2} ! "
+                f"{parse} format=i420 width={width} height={height} framerate={fps}/1 ! "
+                "appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false"
+            )
+            pipe.get_by_name("sink").connect("new-sample", self._on_sample)
+            pipe.set_state(Gst.State.PLAYING)
+        except Exception:
+            try:
+                proc.terminate()
+                proc.wait(2)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(1)
+                except Exception:
+                    pass
+            for stream in (proc.stdout, proc.stderr):
+                if stream:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            raise
+        self.proc = proc
+        self.pipe = pipe
         self.key = key
 
     def _on_sample(self, sink):
@@ -489,43 +642,65 @@ class Tap:
             self._stop_locked(reason)
 
     def _stop_locked(self, reason=""):
-        if self.proc is not None:
+        proc, self.proc = self.proc, None
+        pipe, self.pipe = self.pipe, None
+        self.latest = None
+        if proc is not None:
             if reason:
                 log.info(f"disconnecting from gamescope's feed: {reason}")
-            proc, self.proc = self.proc, None
             try:
                 proc.terminate()  # the child closes its PipeWire stream cleanly on SIGTERM
                 proc.wait(3)
             except Exception:
                 try:
                     proc.kill()
+                    proc.wait(2)
                 except Exception:
                     pass
-        if self.pipe is not None:
-            pipe, self.pipe = self.pipe, None
-            threading.Thread(target=pipe.set_state, args=(Gst.State.NULL,), daemon=True).start()
-        self.latest = None
+        if pipe is not None:
+            # Stop the pipeline before closing proc.stdout so fdsrc never reads a reused FD.
+            def _teardown(p=pipe, pr=proc):
+                try:
+                    p.set_state(Gst.State.NULL)
+                finally:
+                    if pr is not None:
+                        for stream in (pr.stdout, pr.stderr):
+                            if stream:
+                                try:
+                                    stream.close()
+                                except OSError:
+                                    pass
+            threading.Thread(target=_teardown, daemon=True).start()
+        elif proc is not None:
+            for stream in (proc.stdout, proc.stderr):
+                if stream:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
 
     def check(self):
         """Called every couple of seconds: stop when idle, report a stalled or dead feed."""
-        now = time.time()
-        if self.proc is None:
-            return
-        if self.proc.poll() is not None:
-            self.error = "the capture process stopped: " + (self.tail[-1] if self.tail else f"exit {self.proc.returncode}")
-            log.warning(self.error)
-            self.stop()
-            return
-        streaming = self.helper.session is not None
-        if not streaming and now - self.last_used > self.IDLE_STOP_S:
-            self.stop("not used for a while")
-            return
-        last = self.last_frame or self.started
-        if now - last > self.STALL_S:
-            self.error = (f"no frames from gamescope for {self.STALL_S}s with method {self.key[0]} "
-                          f"({self.key[1]} GStreamer); use Re-detect in Diagnostics if this keeps happening")
-            log.warning(self.error)
-            self.stop()
+        with self.lock:
+            now = time.time()
+            if self.proc is None:
+                return
+            if self.proc.poll() is not None:
+                self.error = "the capture process stopped: " + (self.tail[-1] if self.tail else f"exit {self.proc.returncode}")
+                log.warning(self.error)
+                self._stop_locked()
+                return
+            streaming = self.helper.session is not None
+            if not streaming and now - self.last_used > self.IDLE_STOP_S:
+                self._stop_locked("not used for a while")
+                return
+            last = self.last_frame or self.started
+            if now - last > self.STALL_S:
+                method_desc = f"{self.key[0]} ({self.key[1]} GStreamer)" if self.key else "current method"
+                self.error = (f"no frames from gamescope for {self.STALL_S}s with method {method_desc}; "
+                              "use Re-detect in Diagnostics if this keeps happening")
+                log.warning(self.error)
+                self._stop_locked()
 
     def jpeg(self, timeout_s=3):
         """The newest frame as a small JPEG, or None if there isn't a fresh one."""
@@ -548,9 +723,12 @@ class Tap:
                 return None
             buf = out.get_buffer()
             ok, info = buf.map(Gst.MapFlags.READ)
-            data = bytes(info.data)
-            buf.unmap(info)
-            return data
+            if not ok:
+                return None
+            try:
+                return bytes(info.data)
+            finally:
+                buf.unmap(info)
         finally:
             pipe.set_state(Gst.State.NULL)
 
@@ -562,11 +740,30 @@ class Helper:
         self.probe_task = None
         self.probe_status = ""
         self.probe_log = []
+        self.last_probe_failed = 0.0
         self.last_error = None
         self.last_preview = 0.0
         self.session = None
         self.started = time.time()
         self.tap = Tap(self)
+
+    @staticmethod
+    def _http_authorized(request):
+        if not CAPTURE_TOKEN:
+            return True
+        supplied = request.headers.get("X-Discordio-Token") or request.query.get("token") or ""
+        return hmac.compare_digest(supplied, CAPTURE_TOKEN)
+
+    @staticmethod
+    def _ws_origin_allowed(request):
+        origin = request.headers.get("Origin")
+        if not origin:
+            return True
+        try:
+            parsed = urlparse(origin)
+            return parsed.scheme == "https" and parsed.hostname in ALLOWED_ORIGINS
+        except Exception:
+            return False
 
     async def housekeeping(self):
         while True:
@@ -607,21 +804,28 @@ class Helper:
                     log.info(f"streaming will capture with {libs} GStreamer and encode with {MY_LIBS} GStreamer")
                 return
         self.probe_status = ""
+        self.last_probe_failed = time.monotonic()
         self.last_error = "no capture method delivered a frame: " + " | ".join(self.probe_log[-3:])
         log.error(self.last_error)
 
     async def preview(self, request):
         from aiohttp import web  # type: ignore
         h = {"Cache-Control": "no-store"}
+        if not self._http_authorized(request):
+            return web.Response(status=403, text="forbidden", headers=h)
         if self.probe_task and not self.probe_task.done():
             return web.Response(status=202, text=self.probe_status, headers=h)
         if not TEST_SOURCE:
-            node, nodes = find_node()
+            node, nodes = await asyncio.to_thread(find_node)
             if not node:
                 seen = ", ".join(f"{n['name']} [{n['class']}]" for n in nodes) or "none"
                 self.last_error = f"gamescope's video feed isn't in PipeWire (video nodes seen: {seen})"
                 return web.Response(status=503, text=self.last_error, headers=h)
             if not load_settings().get("capture_variant"):
+                if self.session is not None:
+                    return web.Response(status=503, text="stream is already running", headers=h)
+                if self.last_probe_failed and time.monotonic() - self.last_probe_failed < 60:
+                    return web.Response(status=503, text=self.last_error or "no capture method found (retry in 60s or Re-detect)", headers=h)
                 # First run (or Re-detect): find a method once, then remember it.
                 self.probe_task = self.loop.create_task(self.probe(node))
                 self.probe_status = "Finding a capture method that works here..."
@@ -643,15 +847,20 @@ class Helper:
 
     async def status(self, request):
         from aiohttp import web  # type: ignore
-        node, nodes = find_node()
+        if not self._http_authorized(request):
+            return web.Response(status=403, text="forbidden")
+        node, nodes = await asyncio.to_thread(find_node)
+        missing = missing_elements()
+        details = await asyncio.to_thread(explain_missing, missing) if missing else {}
         s = load_settings()
         return web.json_response({
             "pid": os.getpid(),
             "uptime_s": round(time.time() - self.started),
             "libs": MY_LIBS,
             "gstreamer": Gst.version_string(),
-            "missing_elements": missing_elements(),
-            "missing_details": explain_missing(missing_elements()),
+            "hw_encoders": available_hw_encoders(),
+            "missing_elements": missing,
+            "missing_details": details,
             "node": node,
             "video_nodes": nodes,
             "method": s.get("capture_variant") or None,
@@ -667,7 +876,13 @@ class Helper:
 
     async def webrtc(self, request):
         from aiohttp import web, WSMsgType  # type: ignore
-        ws = web.WebSocketResponse()
+        if not self._ws_origin_allowed(request):
+            log.warning("capture: rejected WebSocket from disallowed Origin")
+            return web.Response(status=403, text="forbidden origin")
+        if not self._http_authorized(request):
+            log.warning("capture: rejected WebSocket with invalid token")
+            return web.Response(status=403, text="forbidden")
+        ws = web.WebSocketResponse(max_msg_size=MAX_WS_MESSAGE_BYTES)
         await ws.prepare(request)
         if self.session:
             self.session.close()
@@ -677,7 +892,12 @@ class Helper:
             async for msg in ws:
                 if msg.type != WSMsgType.TEXT:
                     continue
-                await session.handle(json.loads(msg.data))
+                try:
+                    payload = json.loads(msg.data)
+                except json.JSONDecodeError:
+                    session.fail("invalid JSON signaling message")
+                    continue
+                await session.handle(payload)
         finally:
             session.close()
             if self.session is session:
@@ -694,6 +914,8 @@ class Session:
         self.helper, self.ws, self.loop = helper, ws, helper.loop
         self.pipe = None
         self.webrtc = None
+        self._closed = False
+        self._lock = threading.Lock()
         self.frames = 0
         self.last_frame = 0.0
         self.started = time.time()
@@ -723,58 +945,102 @@ class Session:
 
     async def handle(self, data):
         from gi.repository import GstSdp, GstWebRTC  # noqa
+        if not isinstance(data, dict):
+            return
         if "offer" in data:
-            res, sdp = GstSdp.SDPMessage.new_from_text(data["offer"]["sdp"])
+            offer_sdp = (data.get("offer") or {}).get("sdp")
+            if not isinstance(offer_sdp, str):
+                return self.fail("offer is missing SDP")
+            res, sdp = GstSdp.SDPMessage.new_from_text(offer_sdp)
+            if res != GstSdp.SDPResult.OK or sdp is None:
+                return self.fail("could not parse WebRTC offer SDP")
             if data.get("constraints"):
                 log.info(f"Discord asked for: {data['constraints']}")
             if not self.webrtc:
                 try:
-                    vpt, apt = payload_types(sdp)
-                    await asyncio.wait_for(asyncio.to_thread(self.start, vpt, apt), 15)
+                    video_pts, apt = payload_types(sdp)
+                    await asyncio.wait_for(asyncio.to_thread(self.start, video_pts, apt), 15)
                 except asyncio.TimeoutError:
+                    self.close()
                     return self.fail("the capture pipeline didn't start within 15s")
                 except Exception as e:
+                    self.close()
                     return self.fail(f"couldn't start capture: {e}")
+            webrtc = self.webrtc
+            if not webrtc or self._closed:
+                return
             offer = GstWebRTC.WebRTCSessionDescription.new(GstWebRTC.WebRTCSDPType.OFFER, sdp)
-            self.webrtc.emit("set-remote-description", offer, Gst.Promise.new_with_change_func(self.on_offer_set, None, None))
-        elif "ice" in data and self.webrtc:
-            self.webrtc.emit("add-ice-candidate", data["ice"]["sdpMLineIndex"], data["ice"]["candidate"])
+            webrtc.emit("set-remote-description", offer, Gst.Promise.new_with_change_func(self.on_offer_set, None, None))
+        elif "ice" in data and self.webrtc and not self._closed:
+            ice = data.get("ice") or {}
+            if "sdpMLineIndex" in ice and "candidate" in ice:
+                self.webrtc.emit("add-ice-candidate", ice["sdpMLineIndex"], ice["candidate"])
         elif "stop" in data:
             await self.ws.close()
 
-    def start(self, vpt, apt):
+    def start(self, video_pts, apt):
         height, fps, bitrate = stream_settings(load_settings())
         # Frames come from the shared tap, so going live never opens a second
         # connection to gamescope (and the preview keeps working while live).
         variant, libs, _node, feed_w, feed_h, feed_fps = self.helper.tap.ensure(for_stream=True)
+        if self._closed:
+            return
         width, fh = frame_size(height) if height else (feed_w, feed_h)
         width, fh = min(width, feed_w), min(fh, feed_h)
-        self.preset = f"{fh}p{fps}" if height else f"source ({fh}p) @{fps}"
-        if libs != MY_LIBS:
-            self.preset += f" (captured by {libs} GStreamer)"
         self.format = {"width": width, "height": fh, "fps": fps}
         feed_caps = f"video/x-raw,format=I420,width={feed_w},height={feed_h},framerate={feed_fps}/1,pixel-aspect-ratio=1/1"
         out_caps = f"video/x-raw,format=I420,width={width},height={fh},framerate={fps}/1,pixel-aspect-ratio=1/1"
-        desc = (
-            f"webrtcbin name=send latency=0 bundle-policy=max-bundle "
-            f'appsrc name=vsrc is-live=true do-timestamp=true format=time caps="{feed_caps}"{appsrc_extra()} ! '
-            f"identity name=frames silent=true ! "
-            f"videoscale add-borders=true ! videorate drop-only=true ! {out_caps} ! "
-            f"queue max-size-buffers=2 leaky=downstream ! "
-            f"vp8enc deadline=1 cpu-used=8 threads={max(2, min(8, (os.cpu_count() or 4) // 2))} "
-            f"end-usage=cbr target-bitrate={bitrate} keyframe-max-dist={fps * 2} error-resilient=partitions lag-in-frames=0 ! "
-            f"rtpvp8pay picture-id-mode=15-bit ! queue ! application/x-rtp,media=video,encoding-name=VP8,payload={vpt} ! send. "
-            f"{audio_source()} ! audioconvert ! audioresample ! queue ! opusenc ! rtpopuspay ! "
-            f"queue ! application/x-rtp,media=audio,encoding-name=OPUS,payload={apt} ! send."
-        )
+        aud = audio_source()
+        candidates = video_encoder_candidates(video_pts, bitrate, fps)
+        if not candidates:
+            raise RuntimeError("no compatible video encoder found for Discord's WebRTC offer")
+
+        pipe = None
+        webrtc = None
+        chosen = None
+        last_err = None
+        for enc_name, video_branch in candidates:
+            desc = (
+                f"webrtcbin name=send latency=0 bundle-policy=max-bundle "
+                f'appsrc name=vsrc is-live=true do-timestamp=true format=time caps="{feed_caps}"{appsrc_extra()} ! '
+                f"identity name=frames silent=true ! "
+                f"videoscale add-borders=true ! videorate drop-only=true ! {out_caps} ! "
+                f"queue max-size-buffers=2 leaky=downstream ! "
+                f"{video_branch} "
+                f"{aud} ! audioconvert ! audioresample ! queue ! opusenc ! rtpopuspay ! "
+                f"queue ! application/x-rtp,media=audio,encoding-name=OPUS,payload={apt} ! send."
+            )
+            try:
+                cand_pipe = Gst.parse_launch(desc)
+                ret = cand_pipe.set_state(Gst.State.PLAYING)
+                if ret == Gst.StateChangeReturn.FAILURE:
+                    cand_pipe.set_state(Gst.State.NULL)
+                    raise RuntimeError(f"{enc_name} failed to enter PLAYING state")
+                pipe = cand_pipe
+                webrtc = pipe.get_by_name("send")
+                chosen = enc_name
+                break
+            except Exception as e:
+                last_err = e
+                log.warning(f"encoder {enc_name} unavailable ({e}), trying fallback")
+        if pipe is None or webrtc is None:
+            raise RuntimeError(f"all video encoders failed (last error: {last_err})")
+
+        base_preset = f"{fh}p{fps}" if height else f"source ({fh}p) @{fps}"
+        self.preset = f"{base_preset} [{chosen}]"
+        if libs != MY_LIBS:
+            self.preset += f" (captured by {libs} GStreamer)"
         log.info(f"starting stream {self.preset} with method {variant}")
-        self.pipe = Gst.parse_launch(desc)
-        self.webrtc = self.pipe.get_by_name("send")
-        self.webrtc.connect("on-ice-candidate", lambda _, idx, cand: self.send({"ice": {"candidate": cand, "sdpMLineIndex": idx}}))
+        webrtc.connect("on-ice-candidate", lambda _, idx, cand: self.send({"ice": {"candidate": cand, "sdpMLineIndex": idx}}))
         # Count frames reaching the encoder, for diagnostics and the stall warning.
-        self.pipe.get_by_name("frames").get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self.on_frame)
-        self.pipe.set_state(Gst.State.PLAYING)
-        self.vsrc = self.pipe.get_by_name("vsrc")
+        pipe.get_by_name("frames").get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self.on_frame)
+        with self._lock:
+            if self._closed:
+                pipe.set_state(Gst.State.NULL)
+                return
+            self.pipe = pipe
+            self.webrtc = webrtc
+            self.vsrc = pipe.get_by_name("vsrc")
         self.loop.call_soon_threadsafe(lambda: self.loop.create_task(self.watch()))
 
     def push(self, buf):
@@ -821,45 +1087,63 @@ class Session:
 
     def on_offer_set(self, promise, _a, _b):
         promise.wait()
-        self.webrtc.emit("create-answer", None, Gst.Promise.new_with_change_func(self.on_answer, None, None))
+        webrtc = self.webrtc
+        if webrtc is None or self._closed:
+            return
+        webrtc.emit("create-answer", None, Gst.Promise.new_with_change_func(self.on_answer, None, None))
 
     def on_answer(self, promise, _a, _b):
         promise.wait()
+        webrtc = self.webrtc
+        if webrtc is None or self._closed:
+            return
         reply = promise.get_reply()
         answer = reply.get_value("answer") if reply else None
         if answer is None:
             self.loop.call_soon_threadsafe(self.fail, "couldn't create a WebRTC answer (the capture pipeline failed to start)")
             return
-        self.webrtc.emit("set-local-description", answer, Gst.Promise.new())
+        webrtc.emit("set-local-description", answer, Gst.Promise.new())
         self.send({"sdp": {"type": "answer", "sdp": answer.sdp.as_text()}, "format": self.format})
 
     def close(self):
-        self.vsrc = None
-        if self.pipe is not None:
+        with self._lock:
+            self._closed = True
+            self.vsrc = None
             pipe, self.pipe = self.pipe, None
+            self.webrtc = None
+        if pipe is not None:
             # Teardown off the event loop; a stuck source can block it.
             self.loop.run_in_executor(None, pipe.set_state, Gst.State.NULL)
             log.info(f"stream stopped after {round(time.time() - self.started)}s, {self.frames} frames")
-        self.webrtc = None
 
 
 def payload_types(sdp):
-    vpt = apt = None
+    video_pts = {}
+    apt = None
     for i in range(sdp.medias_len()):
         media = sdp.get_media(i)
         for j in range(media.formats_len()):
             fmt = media.get_format(j)
-            if fmt == "webrtc-datachannel":
+            if not fmt or not str(fmt).isdigit():
                 continue
-            caps = media.get_caps_from_media(int(fmt))
-            name = caps.get_structure(0).get_string("encoding-name") if caps else None
-            if name == "VP8" and vpt is None:
-                vpt = int(fmt)
+            pt = int(fmt)
+            caps = media.get_caps_from_media(pt)
+            if not caps or caps.get_size() == 0:
+                continue
+            s = caps.get_structure(0)
+            name = s.get_string("encoding-name")
+            if name == "VP8" and "VP8" not in video_pts:
+                video_pts["VP8"] = pt
+            elif name == "H264" and "H264" not in video_pts:
+                # Prefer packetization-mode=1 (standard WebRTC H.264) when present.
+                pm = s.get_string("packetization-mode")
+                if pm in (None, "1"):
+                    video_pts["H264"] = pt
             elif name == "OPUS" and apt is None:
-                apt = int(fmt)
-    if vpt is None or apt is None:
-        raise RuntimeError(f"Discord's offer has no VP8/Opus (video {vpt}, audio {apt})")
-    return vpt, apt
+                apt = pt
+    if not video_pts or apt is None:
+        raise RuntimeError(f"Discord's offer has no VP8/H264+Opus (video {video_pts}, audio {apt})")
+    return video_pts, apt
 
 
 def stream_settings(s):
@@ -917,7 +1201,7 @@ def main():
         other_missing = check_other_libs(other)
         if other_missing == []:
             log.info(f"{other} GStreamer has everything ({', '.join(missing)} missing here); switching")
-            save_settings(capture_libs=other, capture_variant="")
+            save_settings(capture_libs=other, capture_variant="", capture_source_libs="")
             os._exit(EXIT_SWITCH_LIBS)
         log.error(f"{other} GStreamer is also incomplete: {', '.join(other_missing or ['unusable'])}")
     node, nodes = find_node()
@@ -938,7 +1222,9 @@ if __name__ == "__main__":
         die_with_parent()
         Gst.init(None)
         try:
-            _v, _node, _w, _h, _fps = sys.argv[2], json.loads(sys.argv[3] or "null"), sys.argv[4], sys.argv[5], sys.argv[6]
+            _v = sys.argv[2]
+            _node = json.loads(sys.argv[3] or "null")
+            _w, _h, _fps = int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6])
             src = TEST_SOURCE if _v == "test" else build_source(_v, _node)
             pipe = Gst.parse_launch(
                 f"{src} ! videoconvert ! videoscale add-borders=true ! videorate drop-only=true ! "
@@ -947,10 +1233,7 @@ if __name__ == "__main__":
             stopping = threading.Event()
 
             def on_term(*_):
-                # Disconnect from PipeWire in an orderly way before exiting.
                 stopping.set()
-                threading.Thread(target=lambda: (pipe.set_state(Gst.State.NULL), os._exit(0)), daemon=True).start()
-                threading.Timer(2.5, lambda: os._exit(0)).start()
 
             signal.signal(signal.SIGTERM, on_term)
             pipe.set_state(Gst.State.PLAYING)
@@ -959,9 +1242,11 @@ if __name__ == "__main__":
             while not stopping.is_set() and msg is None:
                 msg = bus.timed_pop_filtered(200 * Gst.MSECOND, Gst.MessageType.ERROR | Gst.MessageType.EOS)
             if stopping.is_set():
-                time.sleep(5)
+                # Disconnect from PipeWire cleanly on the main thread, with a hard timer.
+                quit_after_teardown(pipe, 0, limit_s=2.5)
             if msg and msg.type == Gst.MessageType.ERROR:
                 print(f"capture error: {msg.parse_error()[0].message}", file=sys.stderr, flush=True)
+            quit_after_teardown(pipe, 1, limit_s=2.0)
         except Exception as e:
             print(f"{type(e).__name__}: {e}", file=sys.stderr, flush=True)
         os._exit(1)

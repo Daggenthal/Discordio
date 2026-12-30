@@ -63,7 +63,15 @@ def error(component, message):
 
 
 def on_change(fn):
-    _listeners.append(fn)
+    if fn not in _listeners:
+        _listeners.append(fn)
+
+
+def remove_listener(fn):
+    try:
+        _listeners.remove(fn)
+    except ValueError:
+        pass
 
 
 def snapshot():
@@ -113,6 +121,8 @@ class _RingHandler(logging.Handler):
 
 
 def install_log_handler(logger):
+    if any(isinstance(h, _RingHandler) for h in logger.handlers):
+        return
     h = _RingHandler()
     h.setFormatter(logging.Formatter("%(message)s"))
     logger.addHandler(h)
@@ -144,25 +154,33 @@ def remember_private(*names):
                 _private.add(n)
 
 
-# Words that also appear as names but are part of Discordio's own text.
-_NOT_PRIVATE = {"voice", "general", "direct message", "direct call", "message", "someone", "unknown"}
+# Words that also appear as names but are part of Discordio's own text or JSON.
+_NOT_PRIVATE = {
+    "voice", "general", "direct message", "direct call", "message", "someone", "unknown",
+    "true", "false", "null", "none", "ok", "warn", "error", "off", "pending", "on",
+    "state", "detail", "label", "status", "active", "ready", "live", "steam", "gamescope",
+}
 
 
 def redact_text(text):
     if not isinstance(text, str) or not text:
         return text
     for name in sorted(_private, key=len, reverse=True):
-        if name in text:
+        flags = _re.IGNORECASE if len(name) >= 3 else 0
+        if (name.lower() in text.lower()) if flags else (name in text):
             # Whole words only, so a short name doesn't eat parts of words.
-            text = _re.sub(r"(?<!\w)" + _re.escape(name) + r"(?!\w)", "<name>", text)
+            text = _re.sub(r"(?<!\w)" + _re.escape(name) + r"(?!\w)", "<name>", text, flags=flags)
     return _SNOWFLAKE.sub("<id>", text)
 
 
 def redact(value):
-    """Redact a str / dict / list (anything JSON-like), returning a copy."""
+    """Recursively redact strings in any JSON-like structure without corrupting keys or JSON syntax."""
     if isinstance(value, str):
         return redact_text(value)
-    try:
-        return _json.loads(redact_text(_json.dumps(value, default=str)))
-    except Exception:
-        return value
+    if isinstance(value, dict):
+        return {k: redact(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact(v) for v in value]
+    if isinstance(value, tuple):
+        return [redact(v) for v in value]
+    return value

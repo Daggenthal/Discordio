@@ -14,6 +14,8 @@ calls, the Steam layer is used while the performance overlay is showing.
 """
 
 import asyncio
+import json
+import os
 import time
 from pathlib import Path
 
@@ -23,14 +25,17 @@ STEAM_LAYER_TABS = ("notificationtoasts",)
 
 
 class OverlayManager:
-    def __init__(self, decky, plugin_dir, runtime_dir, settings, state_url, logger):
+    def __init__(self, decky, plugin_dir, runtime_dir, settings, state_url, logger, token=None):
         self.decky = decky
         self.dir = Path(plugin_dir)
         self.runtime = Path(runtime_dir)
         self.settings = settings
         self.state_url = state_url
+        self.token = token
         self.log = logger
         self.proc = None
+        self._pump_task = None
+        self._steam_task = None
         self.last_line = ""
         self.retry_at = 0.0
         self.failures = 0
@@ -38,6 +43,8 @@ class OverlayManager:
         self.status = "starting"
         self.perf = (None, "not checked yet")
         self.call_active = lambda: False  # set by the plugin: ringing or in a call
+        self.on_change = None  # called when active engine or hold changes
+        self._last_active = None
         self.started_at = 0.0
         self.notice_until = 0.0  # a Discordio notice is on screen until then
         self.hold = False  # performance overlay held off for a call (or a notice)
@@ -71,6 +78,9 @@ class OverlayManager:
         s = s or self.settings.load()
         if not self.enabled(s):
             return None
+        choice = s.get("overlay_engine", "auto")
+        if choice in ("gamescope", "steam"):
+            return choice
         visible, _ = self.perf
         if visible is None:  # couldn't tell: the old rule, mangoapp running at all
             visible = system.process_running("mangoapp")
@@ -93,8 +103,24 @@ class OverlayManager:
     def _saved_path(self):
         return self.runtime / "mangohud-saved.conf"
 
+    @staticmethod
+    def _write_no_follow(path, text):
+        flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        try:
+            f = os.fdopen(fd, "w", encoding="utf-8")
+            fd = -1
+            with f:
+                f.write(text)
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
     def _hide_perf(self):
-        path = system.mangohud_config_path()
+        path = system.mangohud_config_path(self.decky)
         if not path:
             return "mangoapp isn't running"
         p = Path(path)
@@ -103,11 +129,11 @@ class OverlayManager:
         except Exception as e:
             return f"can't read {path}: {e}"
         lines = [l.strip() for l in current.splitlines()]
-        if not any(lines) or "no_display" in lines:
+        if not any(lines) or any(l == "no_display" or l.startswith("no_display=1") for l in lines):
             return "already off"
         self.runtime.mkdir(parents=True, exist_ok=True)
         self._saved_path().write_text(f"{path}\n{current}")
-        p.write_text(self.HIDE)
+        self._write_no_follow(path, self.HIDE)
         return "hidden"
 
     def _restore_perf(self):
@@ -116,11 +142,14 @@ class OverlayManager:
             return "nothing to restore"
         try:
             path, _, content = saved.read_text().partition("\n")
+            _, uid, home = system.session_user(self.decky)
             p = Path(path)
+            if not system._is_safe_mangohud_path(path, uid, home):
+                result = "saved path no longer valid"
             # Only if it's still the way we left it: if you (or Steam)
             # changed the performance overlay during the call, that wins.
-            if p.exists() and p.read_text() == self.HIDE:
-                p.write_text(content)
+            elif p.exists() and p.read_text() == self.HIDE:
+                self._write_no_follow(path, content)
                 result = "restored"
             else:
                 result = "changed during the call, left as is"
@@ -151,9 +180,14 @@ class OverlayManager:
             diag.set("perf_hold", diag.OK, f"call or notice {'started' if hold else 'ended'}: performance overlay {result}")
         except Exception as e:
             diag.set("perf_hold", diag.WARN, f"couldn't change the performance overlay: {e}")
-        self.perf = system.perf_overlay_state()
+        self.perf = await asyncio.to_thread(system.perf_overlay_state, self.decky)
         self.log.info("call or notice %s: %s Steam's performance overlay", "started" if hold else "ended",
                       "hiding" if hold else "restoring")
+        if self.on_change:
+            try:
+                self.on_change()
+            except Exception:
+                pass
         try:
             await self.decky.emit("perf_hold", {"hold": hold})
         except Exception as e:
@@ -164,38 +198,54 @@ class OverlayManager:
         return self.proc is not None and self.proc.returncode is None
 
     async def run(self):
-        system.kill_stale(self.runtime / "overlay.pid", str(self.dir / "overlay.py"))
+        _, uid, _ = system.session_user(self.decky)
+        system.kill_stale(self.runtime / "overlay.pid", str(self.dir / "overlay.py"), {0, uid})
         # A call that was in progress when the plugin stopped: give it back.
         try:
             if self._saved_path().exists():
                 self.log.info("performance overlay: %s", self._restore_perf())
         except Exception:
             pass
-        asyncio.get_running_loop().create_task(self._steam_layer())
-        while True:
-            try:
-                self.perf = system.perf_overlay_state()
-                await self._update_hold()
-                active = self.active_engine()
-                if active == "gamescope":
-                    if not self.running and time.monotonic() >= self.retry_at:
-                        await self._start()
-                elif self.running:
-                    await self.stop()  # frees gamescope's slot, e.g. for the FPS overlay
-                if self.proc is not None and self.proc.returncode is not None:
-                    code = self.proc.returncode
-                    self.proc = None
-                    if code not in (0, -15) and active == "gamescope":
-                        self.failures += 1
-                        self.retry_at = time.monotonic() + min(60, 3 * self.failures)
-                        self.status = f"stopped (exit {code}): {self.last_line[-160:]}"
-                self._report(active)
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                self.status = f"error: {e}"
-                diag.set("overlay", diag.ERROR, self.status)
-            await asyncio.sleep(1)
+        self._steam_task = asyncio.get_running_loop().create_task(self._steam_layer())
+        try:
+            while True:
+                try:
+                    self.perf = await asyncio.to_thread(system.perf_overlay_state, self.decky)
+                    await self._update_hold()
+                    active = self.active_engine()
+                    if active != self._last_active:
+                        self._last_active = active
+                        if self.on_change:
+                            try:
+                                self.on_change()
+                            except Exception:
+                                pass
+                    if active == "gamescope":
+                        if not self.running and time.monotonic() >= self.retry_at:
+                            await self._start()
+                    elif self.running:
+                        await self.stop()  # frees gamescope's slot, e.g. for the FPS overlay
+                    if self.proc is not None and self.proc.returncode is not None:
+                        code = self.proc.returncode
+                        self.proc = None
+                        if code not in (0, -15) and active == "gamescope":
+                            self.failures += 1
+                            self.retry_at = time.monotonic() + min(60, 3 * self.failures)
+                            self.status = f"stopped (exit {code}): {self.last_line[-160:]}"
+                    self._report(active)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    self.status = f"error: {e}"
+                    diag.set("overlay", diag.ERROR, self.status)
+                await asyncio.sleep(2)
+        finally:
+            if self._steam_task and not self._steam_task.done():
+                self._steam_task.cancel()
+                try:
+                    await self._steam_task
+                except (asyncio.CancelledError, Exception):
+                    pass
 
     def _report(self, active):
         if active is None:
@@ -213,13 +263,20 @@ class OverlayManager:
             diag.set("overlay", diag.ERROR if self.failures else diag.PENDING, f"gamescope engine: {self.status}")
 
     async def _start(self):
+        self.runtime.mkdir(parents=True, exist_ok=True)
+        cache_dir = self.runtime / "avatars"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        system.chown_to_user(self.runtime, self.decky)
+        system.chown_to_user(cache_dir, self.decky)
         env = {
             **system.user_env(self.decky),
             **system.steam_display(self.decky),
-            "DISCORDIO_CACHE": str(self.runtime / "avatars"),
+            "DISCORDIO_CACHE": str(cache_dir),
             "DISCORDIO_OVERLAY_URL": self.state_url,
             "PYTHONUNBUFFERED": "1",
         }
+        if self.token:
+            env["DISCORDIO_OVERLAY_TOKEN"] = self.token
         # gamescope's overlay slot is an X11 window property; GTK must not pick
         # Wayland even when the session exports WAYLAND_DISPLAY.
         env["GDK_BACKEND"] = "x11"
@@ -228,19 +285,25 @@ class OverlayManager:
         self.proc = await asyncio.create_subprocess_exec(
             system.python(), str(self.dir / "overlay.py"), env=env,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            **system.subprocess_user_kwargs(self.decky),
         )
         (self.runtime / "overlay.pid").write_text(str(self.proc.pid))
         self.status = f"running on {env['DISPLAY']}"
         self.log.info(f"Overlay started on DISPLAY={env['DISPLAY']}")
 
         async def pump(proc):
-            async for raw in proc.stdout:
-                line = raw.decode("utf-8", "replace").rstrip()
-                if line:
-                    self.last_line = line
-                    diag.log_external("[overlay]", line)
+            try:
+                async for raw in proc.stdout:
+                    line = raw.decode("utf-8", "replace").rstrip()
+                    if line:
+                        self.last_line = line
+                        diag.log_external("[overlay]", line)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
 
-        asyncio.get_running_loop().create_task(pump(self.proc))
+        self._pump_task = asyncio.get_running_loop().create_task(pump(self.proc))
 
     async def stop(self):
         if self.running:
@@ -249,17 +312,31 @@ class OverlayManager:
                 await asyncio.wait_for(self.proc.wait(), 3)
             except asyncio.TimeoutError:
                 self.proc.kill()
+                try:
+                    await asyncio.wait_for(self.proc.wait(), 2)
+                except asyncio.TimeoutError:
+                    pass
+        if self._pump_task and not self._pump_task.done():
+            self._pump_task.cancel()
+
+    def _web_script(self):
+        raw = (self.dir / "overlay_web.js").read_text()
+        cfg = json.dumps({"stateUrl": self.state_url, "token": self.token or ""})
+        return f"window.__DISCORDIO_OVERLAY_CFG = {cfg};\n{raw}"
 
     async def _steam_layer(self):
         script = None
         stop = "window.__discordioOverlayStop ? window.__discordioOverlayStop() : 'not running'"
         while True:
             try:
-                if script is None:
-                    script = (self.dir / "overlay_web.js").read_text().replace(
-                        "http://127.0.0.1:65123/overlay", self.state_url)
                 want = self.active_engine() == "steam"
+                if not want and not self.steam_tabs:
+                    await asyncio.sleep(3)
+                    continue
+                if script is None:
+                    script = self._web_script()
                 injected = set()
+                remaining = set(self.steam_tabs)
                 for info in await cdp.list_targets():
                     if not info.get("title", "").lower().startswith(STEAM_LAYER_TABS):
                         continue
@@ -269,13 +346,14 @@ class OverlayManager:
                         if want:
                             await t.evaluate(script, timeout=5)
                             injected.add(t.title)
-                        elif t.title in self.steam_tabs:
+                        elif t.title in remaining:
                             await t.evaluate(stop, timeout=5)
+                            remaining.discard(t.title)
                     except Exception as e:
                         self.log.warning(f"Steam-layer overlay on {t.title}: {e}")
                     finally:
                         await t.close()
-                self.steam_tabs = injected if want else set()
+                self.steam_tabs = injected if want else remaining
             except asyncio.CancelledError:
                 raise
             except Exception:
