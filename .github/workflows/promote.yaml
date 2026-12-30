@@ -1,15 +1,19 @@
-# Marks a tested build as a stable release. Discordio's updater offers
-# stable releases to everyone, and every build only to the Beta channel.
-# Run it from GitHub: Actions > "Promote a build to stable" > Run workflow,
-# and enter the build number (e.g. 60).
+# Promotes the latest beta build (or a chosen tag) to a clean Stable release
+# (e.g. "Discordio v1.0.0") and removes all older releases & tags so only the
+# latest release is shown on GitHub.
 name: Promote a build to stable
 
 on:
   workflow_dispatch:
     inputs:
-      build:
-        description: "Build number to promote (e.g. 60)"
-        required: true
+      version:
+        description: "Stable version to publish (e.g. 1.0.0; blank = package.json version)"
+        required: false
+        default: ""
+      source_tag:
+        description: "Beta tag to promote (blank = newest beta release)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -18,13 +22,89 @@ jobs:
   promote:
     runs-on: ubuntu-latest
     steps:
-      - name: Mark build-${{ inputs.build }} as a full (stable) release
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Promote to clean Stable release and prune older releases
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILD: ${{ inputs.build }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_SOURCE: ${{ inputs.source_tag }}
         run: |
-          set -e
-          gh release view "build-$BUILD" --repo "$GITHUB_REPOSITORY" > /dev/null
-          gh release edit "build-$BUILD" --repo "$GITHUB_REPOSITORY" \
-            --prerelease=false --latest --title "Discordio build $BUILD (stable)"
-          echo "build-$BUILD is now the stable release"
+          set -euo pipefail
+          BASE_VER=$(python3 -c "import json; print(json.load(open('package.json'))['version'].split('-')[0])")
+          VER="${INPUT_VERSION:-$BASE_VER}"
+          VER="${VER#v}"
+          TAG="v$VER"
+
+          SRC_TAG="$INPUT_SOURCE"
+          if [[ -z "$SRC_TAG" ]]; then
+            SRC_TAG=$(gh release list --limit 20 --json tagName,isPrerelease --jq '[.[] | select(.isPrerelease)][0].tagName')
+          fi
+          if [[ -z "$SRC_TAG" || "$SRC_TAG" == "null" ]]; then
+            echo "No beta pre-release found to promote."
+            exit 1
+          fi
+          echo "Promoting $SRC_TAG -> $TAG (Discordio $TAG)"
+
+          TMP=$(mktemp -d)
+          gh release download "$SRC_TAG" -D "$TMP"
+          ZIP=$(ls "$TMP"/*.zip | head -1)
+          NOTES=$(gh release view "$SRC_TAG" --json body --jq '.body')
+
+          # Stamp package.json inside the zip with the clean stable version so
+          # Decky and Discordio's updater recognize it as the stable release.
+          mkdir -p "$TMP/unpacked"
+          unzip -q "$ZIP" -d "$TMP/unpacked"
+          python3 - "$TMP/unpacked/Discordio/package.json" "$VER" <<'PY'
+          import json, sys
+          path, ver = sys.argv[1], sys.argv[2]
+          with open(path) as f:
+              data = json.load(f)
+          data["version"] = ver
+          with open(path, "w") as f:
+              json.dump(data, f, indent=2)
+              f.write("\n")
+          PY
+          rm -f "$TMP/Discordio.zip"
+          (cd "$TMP/unpacked" && zip -qr "$TMP/Discordio.zip" Discordio)
+
+          # Replace existing tag if re-releasing the same version.
+          gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
+
+          ASSETS=("$TMP/Discordio.zip")
+          [[ -f "$TMP/discordio-test.sh" ]] && ASSETS+=("$TMP/discordio-test.sh")
+
+          gh release create "$TAG" "${ASSETS[@]}" \
+            --latest \
+            --title "Discordio $TAG" \
+            --notes "${NOTES:-Discordio $TAG}" \
+            --target "${{ github.sha }}"
+
+          # Delete all older releases & their tags so ONLY this stable release shows.
+          python3 - "$TAG" <<'PY'
+          import json, os, subprocess, sys
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          keep = {sys.argv[1]}
+          raw = subprocess.check_output(
+              ["gh", "api", "--paginate", f"repos/{repo}/releases?per_page=100"],
+              text=True,
+          )
+          dec = json.JSONDecoder()
+          idx, releases = 0, []
+          while idx < len(raw):
+              while idx < len(raw) and raw[idx].isspace():
+                  idx += 1
+              if idx >= len(raw):
+                  break
+              chunk, idx = dec.raw_decode(raw, idx)
+              if isinstance(chunk, list):
+                  releases.extend(chunk)
+          for r in releases:
+              tag = r.get("tag_name")
+              if tag and tag not in keep:
+                  print(f"Removing old release {tag}")
+                  subprocess.run(["gh", "release", "delete", tag, "--yes", "--cleanup-tag"], check=False)
+          PY
+          echo "Published Discordio $TAG as the sole latest release"

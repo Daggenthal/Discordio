@@ -451,7 +451,7 @@ export default definePlugin(() => {
     call("set_hide_names", getUiSettings().hideUsernames).catch(() => {});
   });
   safe("Reopen after update", () =>
-    call<[], any>("get_update_info").then((i) => reopenAfterUpdate(i?.current_build ? `build ${i.current_build}` : "")).catch(() => reopenAfterUpdate(""))
+    call<[], any>("get_update_info").then((i) => reopenAfterUpdate(i?.current_label || (i?.current_build ? `build ${i.current_build}` : ""))).catch(() => reopenAfterUpdate(""))
   );
 
   // DMs and mentions: the overlay shows them as popups; when it can't, a Steam toast.

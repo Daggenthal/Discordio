@@ -29,14 +29,15 @@ jobs:
         with:
           version: '9.4.0'
 
-      # Every CI build gets a build number. The plugin's in-Game-Mode updater
-      # compares it against the newest GitHub release.
+      # Every CI build gets a clean SemVer beta version (e.g. 1.0.0-beta.133).
       - name: Stamp version
         run: |
           BASE=$(node -p "require('./package.json').version.split('-')[0]")
-          VERSION="$BASE-build.${{ github.run_number }}"
+          VERSION="$BASE-beta.${{ github.run_number }}"
           node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json'));p.version='$VERSION';fs.writeFileSync('package.json',JSON.stringify(p,null,2)+'\n')"
+          echo "BASE=$BASE" >> "$GITHUB_ENV"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "TAG=v$VERSION" >> "$GITHUB_ENV"
 
       - name: Build frontend
         run: |
@@ -79,16 +80,73 @@ jobs:
           name: Discordio
           path: out/unzipped/*
 
-      - name: Publish build as a pre-release
+      - name: Publish build as a pre-release and prune old releases
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           ZIP=$(ls out/*.zip | head -1)
           cp "$ZIP" out/Discordio.zip 2>/dev/null || true
-          gh release create "build-${{ github.run_number }}" out/Discordio.zip scripts/discordio-test.sh \
+          gh release create "$TAG" out/Discordio.zip scripts/discordio-test.sh \
             --prerelease \
-            --title "Build ${{ github.run_number }}" \
+            --title "Discordio $TAG" \
             --notes "$(git log -1 --pretty=%s)" \
             --target "${{ github.sha }}"
+
+          # Keep ONLY the single newest Stable release (if any) and this new Beta
+          # pre-release so the Releases page stays clean and uncluttered.
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          keep_beta = os.environ["TAG"]
+          raw = subprocess.check_output(
+              ["gh", "api", "--paginate", f"repos/{repo}/releases?per_page=100"],
+              text=True,
+          )
+          # --paginate concatenates JSON arrays; merge them safely.
+          dec = json.JSONDecoder()
+          idx, releases = 0, []
+          while idx < len(raw):
+              while idx < len(raw) and raw[idx].isspace():
+                  idx += 1
+              if idx >= len(raw):
+                  break
+              chunk, idx = dec.raw_decode(raw, idx)
+              if isinstance(chunk, list):
+                  releases.extend(chunk)
+
+          stable = [r for r in releases if not r.get("draft") and not r.get("prerelease")]
+          stable.sort(key=lambda r: r.get("published_at") or r.get("created_at") or "", reverse=True)
+          keep = {keep_beta}
+          if stable:
+              keep.add(stable[0]["tag_name"])
+
+          for r in releases:
+              tag = r.get("tag_name")
+              if not tag or tag in keep:
+                  continue
+              print(f"Removing old release {tag}")
+              subprocess.run(["gh", "release", "delete", tag, "--yes", "--cleanup-tag"], check=False)
+
+          # Also remove orphan historical build-* tags not attached to any kept release.
+          tags_raw = subprocess.check_output(
+              ["gh", "api", "--paginate", f"repos/{repo}/git/matching-refs/tags/build-"],
+              text=True,
+          )
+          idx, tag_refs = 0, []
+          while idx < len(tags_raw):
+              while idx < len(tags_raw) and tags_raw[idx].isspace():
+                  idx += 1
+              if idx >= len(tags_raw):
+                  break
+              chunk, idx = dec.raw_decode(tags_raw, idx)
+              if isinstance(chunk, list):
+                  tag_refs.extend(chunk)
+          for ref in tag_refs:
+              name = (ref.get("ref") or "").removeprefix("refs/tags/")
+              if name and name not in keep:
+                  print(f"Removing orphan tag {name}")
+                  subprocess.run(["gh", "api", "-X", "DELETE", f"repos/{repo}/git/refs/tags/{name}"], check=False)
+          PY
 

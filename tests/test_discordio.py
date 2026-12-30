@@ -198,8 +198,16 @@ class TestBridgeAndOverlayEngine(unittest.TestCase):
         except ModuleNotFoundError:
             self.skipTest("aiohttp not installed")
         self.assertEqual(updates.build_number("0.1.0-build.42"), 42)
-        self.assertEqual(updates.build_number("build-105"), 105)
+        self.assertEqual(updates.build_number("v1.0.0-beta.133"), 133)
+        self.assertEqual(updates.build_number("v1.0.0"), 0)
         self.assertEqual(updates.build_number("dev"), 0)
+        self.assertLess(updates.version_key("0.1.0-build.132"), updates.version_key("v1.0.0-beta.133"))
+        self.assertLess(updates.version_key("v1.0.0-beta.133"), updates.version_key("v1.0.0"))
+        self.assertLess(updates.version_key("v1.0.0"), updates.version_key("v1.0.1-beta.140"))
+        self.assertLess(updates.version_key("v1.0.1-beta.140"), updates.version_key("v1.0.1"))
+        self.assertEqual(updates.display_version("1.0.0"), "v1.0.0")
+        self.assertEqual(updates.display_version("1.0.0-beta.133"), "v1.0.0-beta.133")
+        self.assertEqual(updates.display_version("dev"), "local build")
 
     def test_overlay_avatar_url_allowlist(self):
         from urllib.parse import urlparse

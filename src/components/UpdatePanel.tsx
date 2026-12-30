@@ -10,6 +10,7 @@ import { Navigation } from "@decky/ui";
 
 type UpdateInfo = {
   current: string;
+  current_label?: string;
   current_build: number;
   available: boolean;
   latest?: string;
@@ -40,7 +41,7 @@ const checkNow = async (): Promise<UpdateInfo> => {
     .then((res) => {
       cached = res;
       lastCheck = Date.now();
-      note("Update check", !res.error, res.error ?? (res.available ? `build ${res.latest_build} available` : "up to date"));
+      note("Update check", !res.error, res.error ?? (res.available ? `${res.latest ?? res.version} available` : "up to date"));
       subscribers.forEach((fn) => fn(res));
       return res;
     })
@@ -69,7 +70,7 @@ export function UpdateBanner() {
   const info = useUpdateInfo();
   const [busy, setBusy] = useState(false);
   if (!info?.available) return null;
-  const current = info.current_build ? `build ${info.current_build}` : info.current || "local build";
+  const current = info.current_label || (info.current_build ? `build ${info.current_build}` : info.current || "local build");
   return (
     <PanelSection title="Update available">
       <PanelSectionRow>
@@ -165,7 +166,7 @@ export function UpdatePanel() {
     }
   };
 
-  const current = info?.current_build ? `build ${info.current_build}` : info?.current || "local build";
+  const current = info?.current_label || (info?.current_build ? `build ${info.current_build}` : info?.current || "local build");
 
   return (
     <>

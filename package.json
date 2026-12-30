@@ -1,6 +1,6 @@
 {
   "name": "discordio",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "type": "module",
   "description": "Discord in SteamOS Game Mode, as a Decky Loader plugin. Based on Deckcord by marios8543.",
   "scripts": {
