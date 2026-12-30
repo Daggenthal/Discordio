@@ -7,10 +7,12 @@
 // one offer and one answer are all that's exchanged).
 (() => {
     const D = window.DISCORDIO;
-    if (!D) return;
-    const realGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    if (!D || D._micInit) return;
+    D._micInit = true;
+    const md = navigator.mediaDevices;
+    const realGetUserMedia = md && md.getUserMedia ? md.getUserMedia.bind(md) : null;
     const answers = {};
-    let pc = null, stream = null, pending = null, seq = 0, lastError = null;
+    let pc = null, stream = null, pending = null, seq = 0, gen = 0, lastError = null, sinkHandle = null;
 
     const iceDone = (p) => new Promise((resolve) => {
         if (p.iceGatheringState === "complete") return resolve();
@@ -20,15 +22,30 @@
         });
     });
 
-    const healthy = () => stream && pc && pc.connectionState === "connected" &&
-        stream.getAudioTracks().some((t) => t.readyState === "live");
+    const withTimeout = (promise, ms, what) => {
+        let t;
+        const timer = new Promise((_, reject) => { t = setTimeout(() => reject(new Error(what)), ms); });
+        return Promise.race([promise, timer]).finally(() => clearTimeout(t));
+    };
+
+    const healthy = () => stream && pc
+        && (pc.connectionState === "connected" || pc.connectionState === "connecting" || pc.connectionState === "new")
+        && stream.getAudioTracks().some((t) => t.readyState === "live");
+
+    function closeCurrent() {
+        if (sinkHandle && sinkHandle.cleanup) { try { sinkHandle.cleanup(); } catch (_) { } }
+        sinkHandle = null;
+        if (pc) { try { pc.close(); } catch (_) { } pc = null; }
+        stream = null;
+    }
 
     function micStream() {
         if (healthy()) return Promise.resolve(stream);
         if (pending) return pending;
-        pending = (async () => {
+        const myGen = ++gen;
+        const promise = (async () => {
             const id = ++seq;
-            if (pc) { try { pc.close(); } catch (_) { } }
+            closeCurrent();
             const p = new RTCPeerConnection({ iceServers: [] });
             p.__discordio = "microphone bridge";
             pc = p;
@@ -37,28 +54,49 @@
             const gotTrack = new Promise((resolve) => {
                 p.ontrack = (e) => { out.addTrack(e.track); resolve(out); };
             });
-            await p.setLocalDescription(await p.createOffer());
-            await iceDone(p);
-            const answer = new Promise((resolve, reject) => { answers[id] = { resolve, reject }; });
-            D.emit("mic", { type: "offer", id, sdp: p.localDescription.sdp });
-            const timeout = (ms, what) => new Promise((_, reject) => setTimeout(() => reject(new Error(what)), ms));
-            const a = await Promise.race([answer, timeout(15000, "Steam didn't answer the microphone request")]);
-            await p.setRemoteDescription({ type: "answer", sdp: a.sdp });
-            const s = await Promise.race([gotTrack, timeout(10000, "no audio arrived from Steam")]);
-            stream = s;
-            if (D.media) D.media.keepFlowing(s, "microphone");
-            lastError = null;
-            D.log("microphone bridge connected");
-            return s;
+            try {
+                await p.setLocalDescription(await p.createOffer());
+                await iceDone(p);
+                if (myGen !== gen) throw new Error("microphone reconnect superseded");
+                const answer = new Promise((resolve, reject) => { answers[id] = { resolve, reject }; });
+                D.emit("mic", { type: "offer", id, sdp: p.localDescription.sdp });
+                let a;
+                try {
+                    a = await withTimeout(answer, 15000, "Steam didn't answer the microphone request");
+                } finally {
+                    delete answers[id];
+                }
+                if (myGen !== gen) throw new Error("microphone reconnect superseded");
+                await p.setRemoteDescription({ type: "answer", sdp: a.sdp });
+                const s = await withTimeout(gotTrack, 10000, "no audio arrived from Steam");
+                if (myGen !== gen) {
+                    try { p.close(); } catch (_) { }
+                    throw new Error("microphone reconnect superseded");
+                }
+                stream = s;
+                if (D.media) sinkHandle = D.media.keepFlowing(s, "microphone");
+                lastError = null;
+                D.log("microphone bridge connected");
+                return s;
+            } catch (e) {
+                delete answers[id];
+                try { p.close(); } catch (_) { }
+                if (pc === p) pc = null;
+                throw e;
+            }
         })().catch((e) => {
-            lastError = String(e.message || e);
-            D.emit("mic", { type: "error", error: lastError });
+            if (myGen === gen) {
+                lastError = String((e && e.message) || e);
+                D.emit("mic", { type: "error", error: lastError });
+            }
             throw e;
-        }).finally(() => { pending = null; });
-        return pending;
+        }).finally(() => { if (pending === promise) pending = null; });
+        pending = promise;
+        return promise;
     }
 
     D.onPush("mic", (d) => {
+        if (!d || d.id == null) return;
         const w = answers[d.id];
         if (!w) return;
         delete answers[d.id];
@@ -77,9 +115,9 @@
         };
         const realSettings = track.getSettings ? track.getSettings.bind(track) : () => ({});
         track.getSettings = () => ({
+            ...realSettings(),
             sampleRate: 48000, sampleSize: 16, channelCount: 1,
             echoCancellation: false, noiseSuppression: false, autoGainControl: false,
-            ...realSettings(),
         });
         return track;
     }
@@ -90,10 +128,11 @@
             // Clones, so Discord stopping its copy doesn't end the bridge.
             return new MediaStream(s.getAudioTracks().map((t) => adaptMic(t.clone())));
         }
+        if (!realGetUserMedia) throw new DOMException("getUserMedia unavailable", "NotSupportedError");
         return realGetUserMedia(constraints);
     };
     if (D.media && D.media.pin) D.media.pin("getUserMedia", discordioUserMedia);
-    else navigator.mediaDevices.getUserMedia = discordioUserMedia;
+    else if (md) md.getUserMedia = discordioUserMedia;
 
     D.method("micStatus", () => ({
         connection: pc ? pc.connectionState : "none",
@@ -101,8 +140,9 @@
         lastError,
     }));
     D.method("micReconnect", async () => {
-        if (pc) { try { pc.close(); } catch (_) { } }
-        stream = null;
+        gen++;
+        pending = null;
+        closeCurrent();
         await micStream();
         return { ok: true };
     });

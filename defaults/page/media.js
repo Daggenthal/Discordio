@@ -41,7 +41,14 @@
                     if (e && e.name === "NotAllowedError") {
                         stats.blocked++;
                         stats.last = `blocked by Chromium's autoplay rule: ${describe(el)}`;
-                        blocked.set(el, Date.now());
+                        const now = Date.now();
+                        blocked.set(el, now);
+                        // Prune old blocked elements so ephemeral Audio nodes can be GC'd.
+                        if (blocked.size > 20) {
+                            for (const [k, at] of blocked) {
+                                if (!k.loop && now - at > 30000) blocked.delete(k);
+                            }
+                        }
                         D.emit("sound_blocked", { sound: describe(el) });
                     } else if (e && e.name !== "AbortError") {
                         stats.failed++;
@@ -118,7 +125,9 @@
         const ctx = new (window.AudioContext || window.webkitAudioContext)();
         if (ctx.state === "suspended") await ctx.resume().catch(() => { });
         if (ctx.state !== "running") {
-            throw new Error(`audio is blocked in the Discord view (state ${ctx.state}); ${stats.last || ""}`);
+            const state = ctx.state;
+            ctx.close().catch(() => { });
+            throw new Error(`audio is blocked in the Discord view (state ${state}); ${stats.last || ""}`);
         }
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
@@ -142,7 +151,11 @@
     // both; muted playback is always allowed, so it doesn't need the unlock.
     const sinks = document.createElement("div");
     sinks.style.cssText = "position:fixed;width:1px;height:1px;left:-10px;top:-10px;overflow:hidden;opacity:0;pointer-events:none";
-    const mountSinks = () => { if (!sinks.isConnected && document.body) document.body.appendChild(sinks); };
+    const mountSinks = () => {
+        if (sinks.isConnected) return;
+        if (document.body) document.body.appendChild(sinks);
+        else addEventListener("DOMContentLoaded", () => { if (!sinks.isConnected && document.body) document.body.appendChild(sinks); }, { once: true });
+    };
     function keepFlowing(stream, label) {
         mountSinks();
         const kind = stream.getVideoTracks().length ? "video" : "audio";
@@ -154,15 +167,32 @@
         el.srcObject = stream;
         sinks.appendChild(el);
         origPlay.call(el).catch((e) => D.warn(`keep-alive player for ${label} didn't start:`, e && e.name));
-        const done = () => {
-            if (stream.getTracks().every((t) => t.readyState === "ended")) { el.srcObject = null; el.remove(); }
+        let cleaned = false;
+        const cleanup = () => {
+            if (cleaned) return;
+            cleaned = true;
+            try { el.pause(); } catch (_) { }
+            el.srcObject = null;
+            el.remove();
         };
-        for (const t of stream.getTracks()) t.addEventListener("ended", done);
-        return el;
+        const done = () => {
+            if (stream.getTracks().every((t) => t.readyState === "ended")) cleanup();
+        };
+        // Script-initiated track.stop() doesn't fire 'ended', so hook stop() too.
+        for (const t of stream.getTracks()) {
+            t.addEventListener("ended", done);
+            if (!t.__dioStopHooked) {
+                t.__dioStopHooked = true;
+                const origStop = t.stop.bind(t);
+                t.stop = () => { origStop(); done(); };
+            }
+        }
+        return { el, cleanup };
     }
 
     // ------------------------------------------------------------------ 3.
     const peers = new Set(); // WeakRef<RTCPeerConnection>
+    let nextPeerId = 0;
     const videoTracks = [];  // { track, at }
     // The remote video that most recently started sending frames: watching a
     // stream unmutes its track (Discord may have created it earlier).
@@ -201,11 +231,15 @@
                         const v = { track: e.track, at: Date.now(), unmutedAt: e.track.muted ? 0 : Date.now(),
                             ids: (e.streams || []).map((s) => s.id).concat([e.track.id]) };
                         e.track.addEventListener("unmute", () => { v.unmutedAt = Date.now(); });
+                        // Prune ended tracks first so active streams are never evicted.
+                        for (let i = videoTracks.length - 1; i >= 0; i--) {
+                            if (videoTracks[i].track.readyState === "ended") videoTracks.splice(i, 1);
+                        }
                         videoTracks.push(v);
                         if (videoTracks.length > 40) videoTracks.shift();
                     }
                 });
-                const id = peers.size;
+                const id = ++nextPeerId;
                 let lastState = "";
                 pc.addEventListener("connectionstatechange", () => {
                     if (pc.__discordio) return;
@@ -278,45 +312,64 @@
     // bridge), measured in this page. Optionally plays it back so you hear
     // yourself through Discord's output, which also tests the speakers.
     let micTest = null;
+    let micTestGen = 0;
     async function startMicTest({ seconds = 6, loopback = false } = {}) {
+        const myGen = ++micTestGen;
         if (micTest) micTest.stop();
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        keepFlowing(stream, "mic test");
+        if (myGen !== micTestGen) {
+            try { stream.getTracks().forEach((t) => t.stop()); } catch (_) { }
+            return { peak: 0, average: 0, audioState: "cancelled", loopback, verdict: "cancelled" };
+        }
+        const sink = keepFlowing(stream, "mic test");
         const ctx = new (window.AudioContext || window.webkitAudioContext)();
-        if (ctx.state === "suspended") await ctx.resume().catch(() => { });
-        const audioState = ctx.state;
-        const src = ctx.createMediaStreamSource(stream);
-        const an = ctx.createAnalyser();
-        an.fftSize = 1024;
-        src.connect(an);
-        if (loopback) src.connect(ctx.destination);
-        const buf = new Float32Array(an.fftSize);
-        let peak = 0, sum = 0, n = 0;
-        const timer = setInterval(() => {
-            an.getFloatTimeDomainData(buf);
-            let sq = 0;
-            for (const v of buf) sq += v * v;
-            const level = Math.min(1, Math.sqrt(sq / buf.length) * 4);
-            peak = Math.max(peak, level); sum += level; n++;
-            D.emit("mic_level", { level: +level.toFixed(3) });
-        }, 100);
+        let timer = null, doneTimer = null, resolveWait = null;
         const stop = () => {
             clearInterval(timer);
+            clearTimeout(doneTimer);
+            try { sink && sink.cleanup && sink.cleanup(); } catch (_) { }
             try { stream.getTracks().forEach((t) => t.stop()); } catch (_) { }
             ctx.close().catch(() => { });
-            micTest = null;
+            if (micTest && micTest.stop === stop) micTest = null;
+            if (resolveWait) { const r = resolveWait; resolveWait = null; r(); }
         };
         micTest = { stop };
-        await new Promise((r) => setTimeout(r, seconds * 1000));
-        if (micTest && micTest.stop === stop) stop();
-        return {
-            peak: +peak.toFixed(3), average: n ? +(sum / n).toFixed(3) : 0,
-            audioState, loopback,
-            verdict: peak < 0.02 ? "silent" : peak < 0.08 ? "quiet" : "ok",
-        };
+        try {
+            if (ctx.state === "suspended") await ctx.resume().catch(() => { });
+            if (myGen !== micTestGen) { stop(); return { peak: 0, average: 0, audioState: "cancelled", loopback, verdict: "cancelled" }; }
+            const audioState = ctx.state;
+            const src = ctx.createMediaStreamSource(stream);
+            const an = ctx.createAnalyser();
+            an.fftSize = 1024;
+            src.connect(an);
+            if (loopback) src.connect(ctx.destination);
+            const buf = new Float32Array(an.fftSize);
+            let peak = 0, sum = 0, n = 0;
+            timer = setInterval(() => {
+                an.getFloatTimeDomainData(buf);
+                let sq = 0;
+                for (const v of buf) sq += v * v;
+                const level = Math.min(1, Math.sqrt(sq / buf.length) * 4);
+                peak = Math.max(peak, level); sum += level; n++;
+                D.emit("mic_level", { level: +level.toFixed(3) });
+            }, 100);
+            await new Promise((r) => {
+                resolveWait = r;
+                doneTimer = setTimeout(() => { resolveWait = null; r(); }, seconds * 1000);
+            });
+            stop();
+            return {
+                peak: +peak.toFixed(3), average: n ? +(sum / n).toFixed(3) : 0,
+                audioState, loopback,
+                verdict: peak < 0.02 ? "silent" : peak < 0.08 ? "quiet" : "ok",
+            };
+        } catch (e) {
+            stop();
+            throw e;
+        }
     }
     D.method("micTest", (p) => startMicTest(p || {}));
-    D.method("micTestStop", () => { if (micTest) micTest.stop(); return { ok: true }; });
+    D.method("micTestStop", () => { micTestGen++; if (micTest) micTest.stop(); return { ok: true }; });
 
     // ------------------------------------------------------------------ 5.
     // Keep Discordio's microphone / screen capture hooks in place. Vencord's

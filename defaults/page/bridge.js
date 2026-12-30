@@ -25,26 +25,54 @@
     const methods = {};
     const pushListeners = {};
     let ws = null, ready = false, backoff = 500;
+    const expectedServerToken = CFG.serverToken || null;
+
+    const snowflake = (id, label = "id") => {
+        const s = String(id ?? "");
+        if (!/^\d{15,22}$/.test(s)) throw new Error(`Invalid ${label}`);
+        return s;
+    };
 
     const send = (msg) => {
-        if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg));
+        if (ws && ws.readyState === 1) {
+            try { ws.send(JSON.stringify(msg)); } catch (e) { warn("send failed", e); }
+        }
     };
     const emit = (name, data) => send({ t: "event", name, data });
 
     function connect() {
+        let sock;
         try {
-            ws = new WebSocket(CFG.bridgeUrl || "ws://127.0.0.1:65123/bridge");
+            sock = new WebSocket(CFG.bridgeUrl || "ws://127.0.0.1:65123/bridge");
         } catch (e) {
             setTimeout(connect, backoff);
+            backoff = Math.min(5000, backoff * 2);
             return;
         }
-        ws.onopen = () => {
+        ws = sock;
+        let serverVerified = !expectedServerToken;
+        sock.onopen = () => {
             backoff = 500;
-            if (ready) hello();
+            if (serverVerified && ready) hello();
         };
-        ws.onmessage = async (ev) => {
+        sock.onmessage = async (ev) => {
             let msg;
             try { msg = JSON.parse(ev.data); } catch (_) { return; }
+            if (msg.t === "welcome") {
+                if (expectedServerToken && msg.token !== expectedServerToken) {
+                    warn("Bridge rejected: unexpected server token");
+                    try { sock.close(); } catch (_) { }
+                    return;
+                }
+                serverVerified = true;
+                if (ready) hello();
+                return;
+            }
+            if (!serverVerified) {
+                warn("Bridge rejected: unauthenticated server message");
+                try { sock.close(); } catch (_) { }
+                return;
+            }
             if (msg.t === "req") {
                 const fn = methods[msg.method];
                 if (!fn) return send({ t: "res", id: msg.id, ok: false, error: `unknown method ${msg.method}` });
@@ -64,11 +92,12 @@
                 }
             }
         };
-        ws.onclose = () => {
+        sock.onclose = () => {
+            if (ws === sock) ws = null;
             setTimeout(connect, backoff);
             backoff = Math.min(5000, backoff * 2);
         };
-        ws.onerror = () => { try { ws.close(); } catch (_) { } };
+        sock.onerror = () => { try { sock.close(); } catch (_) { } };
     }
 
     function hello() {
@@ -220,7 +249,8 @@
         try {
             const set = discordSetting("status", "customStatus");
             const v = set && set.getSetting && set.getSetting();
-            if (v && (v.text || v.emojiId || v.emojiName)) {
+            const expired = v && Number(v.expiresAtMs) > 0 && Number(v.expiresAtMs) <= Date.now();
+            if (v && !expired && (v.text || v.emojiId || v.emojiName)) {
                 custom = v.text || "";
                 emoji = statusEmoji({ id: v.emojiId && v.emojiId !== "0" ? String(v.emojiId) : null, name: v.emojiName });
             }
@@ -263,7 +293,11 @@
             else if (Number(clearAfter) > 0) expires = Date.now() + Number(clearAfter) * 60000;
             const set = discordSetting("status", "customStatus");
             let prev = null;
-            try { prev = set && set.getSetting && set.getSetting(); } catch (_) { }
+            try {
+                const rawPrev = set && set.getSetting && set.getSetting();
+                const expired = rawPrev && Number(rawPrev.expiresAtMs) > 0 && Number(rawPrev.expiresAtMs) <= Date.now();
+                if (rawPrev && !expired) prev = rawPrev;
+            } catch (_) { }
             let emojiId = null, emojiName = null;
             if (emoji === "none") { /* removed */ }
             else if (emoji && (emoji.id || emoji.name)) { emojiId = emoji.id ? String(emoji.id) : null; emojiName = emoji.name || null; }
@@ -428,8 +462,13 @@
 
     const SHARE = /^(share (your )?screen|go live|screen ?share)/i;
     async function startViaUi(tried, vc) {
-        const before = window.DISCORDIO.captureRequests || 0;
-        const captured = () => (window.DISCORDIO.captureRequests || 0) !== before;
+        const beforeReq = window.DISCORDIO.captureRequests || 0;
+        const beforeStart = window.DISCORDIO.captureStarted || 0;
+        const captureResult = () => {
+            if ((window.DISCORDIO.captureStarted || 0) !== beforeStart) return "started";
+            if ((window.DISCORDIO.captureRequests || 0) !== beforeReq && window.DISCORDIO.captureLastError) return "failed";
+            return null;
+        };
         let share = findButton(SHARE);
         if (!share && vc && openCallPage(vc)) {
             log("Go Live: opened the call page to reach Share Screen");
@@ -442,7 +481,9 @@
         }
         log(`Go Live: pressing "${share.getAttribute("aria-label") || share.textContent.trim()}"`);
         share.click();
-        if (await waitFor(captured, 2500)) return { method: "ui" };
+        const r1 = await waitFor(captureResult, 2500);
+        if (r1 === "started") return { method: "ui" };
+        if (r1 === "failed") throw new Error(window.DISCORDIO.captureLastError);
         // Discord's Go Live dialog (quality / source): press its Go Live.
         const go = await waitFor(() => {
             for (const d of dialogs()) {
@@ -454,15 +495,19 @@
         if (!go) { tried.push("ui: no Go Live button in Discord's dialog"); return null; }
         log("Go Live: confirming in Discord's dialog");
         go.click();
-        if (await waitFor(captured, 8000)) return { method: "ui+dialog" };
+        const r2 = await waitFor(captureResult, 8000);
+        if (r2 === "started") return { method: "ui+dialog" };
+        if (r2 === "failed") throw new Error(window.DISCORDIO.captureLastError);
         tried.push("ui: Discord didn't ask for the screen after Go Live");
         return null;
     }
 
     function setGoLiveSource(quality) {
         const q = quality || {};
-        const height = q.resolution === "source" ? 1080 : Number(q.resolution) || 720;
-        const fps = Number(q.fps) || 30;
+        const lim = streamLimits();
+        let height = q.resolution === "source" ? 0 : parseInt(q.resolution, 10) || 720;
+        if (lim.max_height !== null && (height === 0 || height > lim.max_height)) height = lim.max_height;
+        const fps = Math.min(parseInt(q.fps, 10) || 30, lim.max_fps);
         const settings = {
             desktopSettings: { sourceId: "screen:0:0", sound: true },
             qualityOptions: { preset: 3, resolution: height, frameRate: fps },
@@ -538,12 +583,14 @@
 
     // ----------------------------------------------------------- screenshots
     async function postScreenshot(channelId, b64, filename) {
+        const cid = snowflake(channelId, "channelId");
+        if (typeof b64 !== "string" || !b64) throw new Error("Screenshot data is empty");
         const RestAPI = C().RestAPI;
         const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
         const name = filename || "screenshot.jpg";
         // Discord's attachment flow: reserve an upload URL, PUT the file, send.
         const res = await RestAPI.post({
-            url: `/channels/${channelId}/attachments`,
+            url: `/channels/${cid}/attachments`,
             body: { files: [{ filename: name, file_size: bytes.length, id: "0" }] },
         });
         const att = res && res.body && res.body.attachments && res.body.attachments[0];
@@ -552,7 +599,7 @@
         const put = await fetch(att.upload_url, { method: "PUT", body: new Blob([bytes], { type }) });
         if (!put.ok) throw new Error(`upload failed (HTTP ${put.status})`);
         await RestAPI.post({
-            url: `/channels/${channelId}/messages`,
+            url: `/channels/${cid}/messages`,
             body: {
                 content: "",
                 nonce: C().SnowflakeUtils ? C().SnowflakeUtils.fromTimestamp(Date.now()) : String(Date.now()),
@@ -600,14 +647,15 @@
                         const r = await C().RestAPI.get({ url: "/applications/detectable" });
                         detectable = (r && r.body) || [];
                     }
-                    const hit = detectable.find((a) => a.name === game);
+                    const needle = String(game).toLowerCase();
+                    const hit = detectable.find((a) => a.name && a.name.toLowerCase() === needle);
                     if (hit) appId = appIds[game] = hit.id;
                 } catch (_) { }
             }
         }
         dispatch({
             type: "LOCAL_ACTIVITY_UPDATE",
-            activity: game ? { application_id: appId, name: game, type: 0, flags: 1, timestamps: { start: Date.now() } } : {},
+            activity: game ? { application_id: appId, name: game, type: 0, flags: 1, timestamps: { start: Date.now() } } : null,
             socketId: "Discordio",
         });
         return { ok: true };
@@ -679,6 +727,27 @@
         const m = (window.DISCORDIO || {}).media;
         return m && m.remoteVideoCandidates ? m.remoteVideoCandidates(since) : [];
     };
+    // Read one VideoFrame with a cancellable timer, closing any late-resolving
+    // frame so WebCodecs decoder buffers never leak.
+    async function readFrameTimed(reader, ms) {
+        let timer = null;
+        let timedOut = false;
+        const readP = reader.read().then((r) => {
+            if (timedOut && r && r.value) {
+                try { r.value.close(); } catch (_) { }
+                return null;
+            }
+            return r;
+        });
+        const timeoutP = new Promise((resolve) => {
+            timer = setTimeout(() => { timedOut = true; resolve(null); }, ms);
+        });
+        try {
+            return await Promise.race([readP, timeoutP]);
+        } finally {
+            clearTimeout(timer);
+        }
+    }
     // Is this track actually delivering pictures? A stream watched before
     // can leave a track behind that's "live" but black.
     async function hasFrames(track, ms) {
@@ -686,11 +755,11 @@
         const c = track.clone();
         const r = new MediaStreamTrackProcessor({ track: c }).readable.getReader();
         try {
-            const res = await Promise.race([r.read(), sleep(ms).then(() => null)]);
+            const res = await readFrameTimed(r, ms);
             if (res && res.value) { res.value.close(); return true; }
             return false;
         } catch (_) { return false; } finally {
-            try { r.cancel(); } catch (_) { }
+            try { r.cancel().catch(() => { }); } catch (_) { }
             try { c.stop(); } catch (_) { }
         }
     }
@@ -728,13 +797,24 @@
         pip = st;
         (async () => {
             const canvas = typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(width, Math.round(width * 9 / 16)) : null;
-            if (!canvas) { emit("pip", { error: "this browser can't draw the frames" }); return; }
+            if (!canvas) {
+                if (pip === st) pip = null;
+                st.on = false;
+                emit("pip", { error: "this browser can't draw the frames" });
+                return;
+            }
             const ctx = canvas.getContext("2d");
-            const send = async (src, sw, sh) => {
-                if (!sw || !sh) return;
-                const h = Math.max(2, Math.round(width * sh / sw));
-                if (canvas.height !== h) canvas.height = h;
-                ctx.drawImage(src, 0, 0, width, h);
+            const drawAndSend = async (src, sw, sh, closeAfterDraw) => {
+                let h = 0;
+                try {
+                    if (!sw || !sh) return;
+                    h = Math.max(2, Math.round(width * sh / sw));
+                    if (canvas.height !== h) canvas.height = h;
+                    ctx.drawImage(src, 0, 0, width, h);
+                } finally {
+                    // Release GPU VideoFrame immediately after synchronous drawImage.
+                    if (closeAfterDraw) { try { src.close(); } catch (_) { } }
+                }
                 const blob = await canvas.convertToBlob({ type: "image/jpeg", quality: 0.72 });
                 emit("pip_frame", { seq: ++st.seq, data: await blobToB64(blob), w: width, h, name: name || null });
             };
@@ -764,24 +844,25 @@
                     st.reader = reader;
                     while (st.on) {
                         let r;
-                        try { r = await Promise.race([reader.read(), sleep(3000).then(() => null)]); } catch (_) { break; }
+                        try { r = await readFrameTimed(reader, 15000); } catch (_) { break; }
                         if (!r || r.done) break; // stalled or ended: look for the video again
                         const frame = r.value;
                         const now = performance.now();
                         if (now - last >= 1000 / st.fps - 2) {
                             last = now;
-                            try { await send(frame, frame.displayWidth, frame.displayHeight); } catch (e) { warn("pip frame", e); }
+                            try { await drawAndSend(frame, frame.displayWidth, frame.displayHeight, true); } catch (e) { warn("pip frame", e); }
+                        } else {
+                            try { frame.close(); } catch (_) { }
                         }
-                        frame.close();
                     }
-                    try { reader.cancel(); } catch (_) { }
+                    try { reader.cancel().catch(() => { }); } catch (_) { }
                 } else {
                     const v = document.createElement("video");
                     v.muted = true; v.playsInline = true; v.srcObject = new MediaStream([clone]);
                     try { await v.play(); } catch (_) { }
                     while (st.on && clone.readyState === "live") {
                         await sleep(1000 / st.fps);
-                        try { await send(v, v.videoWidth, v.videoHeight); } catch (_) { }
+                        try { await drawAndSend(v, v.videoWidth, v.videoHeight, false); } catch (_) { }
                     }
                     v.srcObject = null;
                 }
@@ -800,7 +881,7 @@
         if (!st) return { ok: true };
         pip = null;
         st.on = false;
-        try { st.reader && st.reader.cancel(); } catch (_) { }
+        try { st.reader && st.reader.cancel().catch(() => { }); } catch (_) { }
         try { st.track && st.track.stop(); } catch (_) { }
         if (!quiet) emit("pip", { stopped: true });
         return { ok: true };
@@ -828,34 +909,51 @@
         (async () => {
             const v = el.querySelector("video");
             let lastFrame = 0;
-            const tick = () => { lastFrame = performance.now(); if (st.on && v.requestVideoFrameCallback) v.requestVideoFrameCallback(tick); };
-            let first = true;
-            while (st.on) {
-                const track = await findStreamVideo((since || 0) - 2000, st, first ? 40 : 15);
-                if (!st.on) return;
-                if (!track) {
-                    if (first) {
-                        msg(`The ${what}'s video didn't arrive. Press B to go back.`);
-                        emit("pip", { error: `the ${what}'s video didn't arrive (player)` });
-                        return;
-                    }
-                    if (!watching && !watchingCam) { msg(`The ${what} ended. Press B to go back.`); return; }
-                    // Paused on their side (a phone locked): wait for it.
-                    msg(`${what === "camera" ? "Camera" : "Stream"} paused. Waiting for it to come back...`);
-                    await sleep(1500);
-                    continue;
+            let vfcId = null;
+            const cancelVfc = () => {
+                if (vfcId !== null && v.cancelVideoFrameCallback) {
+                    try { v.cancelVideoFrameCallback(vfcId); } catch (_) { }
+                    vfcId = null;
                 }
-                first = false;
-                v.srcObject = new MediaStream([track]);
-                try { await v.play(); } catch (_) { }
-                msg("");
+            };
+            const tick = () => {
+                vfcId = null;
                 lastFrame = performance.now();
-                if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(tick);
-                // Went black: find the video again.
-                while (st.on && track.readyState === "live" && (!v.requestVideoFrameCallback || performance.now() - lastFrame < 3000)) await sleep(500);
-                if (!st.on) return;
-                if (watching || watchingCam) msg("Reconnecting...");
-                else { msg(`The ${what} ended. Press B to go back.`); return; }
+                if (st.on && v.requestVideoFrameCallback) vfcId = v.requestVideoFrameCallback(tick);
+            };
+            let first = true;
+            try {
+                while (st.on) {
+                    const track = await findStreamVideo((since || 0) - 2000, st, first ? 40 : 15);
+                    if (!st.on) return;
+                    if (!track) {
+                        if (first) {
+                            msg(`The ${what}'s video didn't arrive. Press B to go back.`);
+                            emit("pip", { error: `the ${what}'s video didn't arrive (player)` });
+                            return;
+                        }
+                        if (!watching && !watchingCam) { msg(`The ${what} ended. Press B to go back.`); return; }
+                        // Paused on their side (a phone locked): wait for it.
+                        msg(`${what === "camera" ? "Camera" : "Stream"} paused. Waiting for it to come back...`);
+                        await sleep(1500);
+                        continue;
+                    }
+                    first = false;
+                    cancelVfc();
+                    v.srcObject = new MediaStream([track]);
+                    try { await v.play(); } catch (_) { }
+                    msg("");
+                    lastFrame = performance.now();
+                    if (v.requestVideoFrameCallback) vfcId = v.requestVideoFrameCallback(tick);
+                    // Wait until track ends or stalls for 15s (static screens can go several seconds without frames).
+                    while (st.on && track.readyState === "live" && (!v.requestVideoFrameCallback || performance.now() - lastFrame < 15000)) await sleep(500);
+                    cancelVfc();
+                    if (!st.on) return;
+                    if (watching || watchingCam) msg("Reconnecting...");
+                    else { msg(`The ${what} ended. Press B to go back.`); return; }
+                }
+            } finally {
+                cancelVfc();
             }
         })();
         return { ok: true };
@@ -906,12 +1004,14 @@
             stream = all.find((x) => x.ownerId === userId) || null;
         } catch (_) { }
         if (!stream) throw new Error("They aren't streaming right now");
-        watchingCam = null;
         const key = streamKey(stream);
+        // Close a previously watched stream/camera if switching to a different one.
+        if (watchingCam || (watching && watching !== key)) stopWatching();
         // Watching a server stream means being in its voice channel.
         if (stream.channelId && voiceChannelId() !== stream.channelId) {
             selectVoice(stream.guildId || null, stream.channelId);
-            await waitFor(() => voiceChannelId() === stream.channelId, 5000);
+            const joined = await waitFor(() => voiceChannelId() === stream.channelId, 5000);
+            if (!joined) throw new Error("Couldn't join their voice channel to watch the stream");
         }
         const a = props("watchStreamAndTransitionToStream") || props("watchStream");
         const since = Date.now();
@@ -921,8 +1021,8 @@
         watching = key;
         let name = null;
         try { const u = C().UserStore.getUser(userId); name = friendName(u) || userName(u); } catch (_) { }
-        if (inOverlay) pipStart({ since, name, fps });
-        if (asPlayer) showPlayer({ since, name });
+        if (inOverlay) pipStart({ since, name, fps, userId });
+        if (asPlayer) showPlayer({ since, name, userId });
         // Show the stream full-size in Discord's call page.
         try { openCallPage(stream.channelId); } catch (_) { }
         return { ok: true, name };
@@ -990,8 +1090,10 @@
             emit("watch_ended", { camera: true, user_id: who });
         }
     }, 2000);
+    let camWatchGen = 0;
     async function watchCamera(userId, inOverlay, fps, asPlayer) {
         if (!cameraOwners().includes(userId)) throw new Error("Their camera isn't on");
+        const myGen = ++camWatchGen;
         // One picture at a time: stop a stream or another camera first.
         stopWatching();
         camsAllowed.add(userId);
@@ -1003,8 +1105,10 @@
             // to tell it apart from other cameras and streams).
             setCameraOff(userId, true);
             await sleep(500);
+            if (myGen !== camWatchGen) return { ok: false, cancelled: true };
             setCameraOff(userId, false);
         }
+        if (myGen !== camWatchGen) return { ok: false, cancelled: true };
         watchingCam = userId;
         let name = null;
         try { const u = C().UserStore.getUser(userId); name = friendName(u) || userName(u); } catch (_) { }
@@ -1314,7 +1418,7 @@
     function captchaShown() {
         if (document.querySelector('iframe[src*="hcaptcha"], iframe[src*="captcha"], iframe[title*="captcha" i]')) return true;
         for (const d of document.querySelectorAll("[role=dialog]")) {
-            if (/are you human|captcha|verify (that )?you/i.test(d.textContent || "")) return true;
+            if (/are you human|verify (that )?you are human|complete the captcha/i.test(d.textContent || "")) return true;
         }
         return false;
     }
@@ -1390,8 +1494,9 @@
             : action === "disconnect" ? { channel_id: null }
             : null;
         if (!body) throw new Error("Unknown action " + action);
+        const uid = snowflake(userId, "userId");
         try {
-            await C().RestAPI.patch({ url: `/guilds/${ch.guild_id}/members/${userId}`, body });
+            await C().RestAPI.patch({ url: `/guilds/${snowflake(ch.guild_id, "guildId")}/members/${uid}`, body });
         } catch (e) {
             const status = e && (e.status || (e.body && e.body.code));
             if (e && e.status === 403) throw new Error("You don't have permission to do that in this server");
@@ -1590,9 +1695,9 @@
     }
 
     async function declineCall(channelId) {
-        const cid = channelId || (incoming && incoming.channel_id);
-        if (!cid) throw new Error("No call is ringing");
+        const cid = snowflake(channelId || (incoming && incoming.channel_id), "channelId");
         const u = me();
+        if (!u) throw new Error("Not logged in");
         // Same as Discord's Decline button: stop ringing just for us.
         try {
             const a = props("stopRinging", "ring");
@@ -1655,8 +1760,9 @@
         return { channel_id: id, label: channelLabel(ch) };
     });
     m("callChannel", async ({ channelId }) => {
-        const method = selectVoice(null, channelId);
-        try { await C().RestAPI.post({ url: `/channels/${channelId}/call/ring`, body: { recipients: null } }); } catch (_) { }
+        const cid = snowflake(channelId, "channelId");
+        const method = selectVoice(null, cid);
+        try { await C().RestAPI.post({ url: `/channels/${cid}/call/ring`, body: { recipients: null } }); } catch (_) { }
         return { ok: true, method };
     });
     m("answerCall", ({ channelId }) => { ringStop(); return answerCall(channelId); });
@@ -1678,7 +1784,9 @@
     m("voice", () => voiceInfo());
     m("setPtt", ({ down }) => {
         const M = store("MediaEngineStore");
-        const conns = M.getMediaEngine().connections;
+        const eng = M && M.getMediaEngine && M.getMediaEngine();
+        const conns = eng && eng.connections;
+        if (!conns) return { ok: false };
         for (const c of conns.values ? conns.values() : Object.values(conns)) {
             try { c.setForceAudioInput(!!down); } catch (_) { }
         }
@@ -1686,21 +1794,24 @@
     });
     m("enablePtt", ({ enabled }) => {
         const M = store("MediaEngineStore");
+        const settings = M && M.getSettings && M.getSettings();
         dispatch({
             type: "AUDIO_SET_MODE", context: "default",
             mode: enabled ? "PUSH_TO_TALK" : "VOICE_ACTIVITY",
-            options: M.getSettings().modeOptions,
+            options: (settings && settings.modeOptions) || {},
         });
         return { ok: true };
     });
     // Voice activity sensitivity (Discord's "Input Sensitivity").
     m("voiceMode", () => {
-        const s = store("MediaEngineStore").getSettings();
+        const M = store("MediaEngineStore");
+        const s = (M && M.getSettings && M.getSettings()) || {};
         const o = s.modeOptions || {};
-        return { mode: s.mode, autoThreshold: o.autoThreshold !== false, threshold: typeof o.threshold === "number" ? o.threshold : -60 };
+        return { mode: s.mode || "VOICE_ACTIVITY", autoThreshold: o.autoThreshold !== false, threshold: typeof o.threshold === "number" ? o.threshold : -60 };
     });
     m("setSensitivity", ({ auto, threshold }) => {
-        const s = store("MediaEngineStore").getSettings();
+        const M = store("MediaEngineStore");
+        const s = (M && M.getSettings && M.getSettings()) || {};
         const options = { ...(s.modeOptions || {}), autoThreshold: !!auto };
         if (typeof threshold === "number") options.threshold = Math.max(-100, Math.min(0, threshold));
         dispatch({ type: "AUDIO_SET_MODE", context: "default", mode: s.mode || "VOICE_ACTIVITY", options });
@@ -1708,12 +1819,16 @@
     });
     m("setActivity", ({ game }) => setActivity(game));
     m("recentChannels", () => recentTextChannels());
-    m("postScreenshot", async ({ channelId, userId, data, filename }) =>
-        postScreenshot(channelId || await dmChannel(userId), data, filename));
+    m("postScreenshot", async ({ channelId, userId, data, filename }) => {
+        if (!channelId && !userId) throw new Error("Choose a channel or friend first");
+        return postScreenshot(channelId || await dmChannel(userId), data, filename);
+    });
     m("textChannels", ({ guildId }) => textChannels(guildId));
     m("history", ({ channelId, limit }) => history(channelId, limit));
-    m("sendMessage", ({ channelId, userId, content, replyTo }) =>
-        (channelId ? Promise.resolve(channelId) : dmChannel(userId)).then((id) => sendMessage(id, content, replyTo)));
+    m("sendMessage", ({ channelId, userId, content, replyTo }) => {
+        if (!channelId && !userId) throw new Error("Choose a channel or friend first");
+        return (channelId ? Promise.resolve(channelId) : dmChannel(userId)).then((id) => sendMessage(id, content, replyTo));
+    });
     m("gifs", ({ query }) => gifs(query));
     m("goLive", ({ quality, uiOnly }) => goLive(false, quality, !!uiOnly));
     m("pageVisible", () => ({ visible: document.visibilityState === "visible", info: pageInfo() }));
@@ -1762,7 +1877,7 @@
         if (!keepEmoji) text = text.replace(/<a?:(\w+):\d+>/g, ":$1:");
         if (!text && msg.attachments && msg.attachments.length) text = `[${msg.attachments.length > 1 ? msg.attachments.length + " attachments" : "attachment"}]`;
         if (!text && msg.embeds && msg.embeds.length) text = "[embed]";
-        if (!text && msg.sticker_items && msg.sticker_items.length) text = "[sticker]";
+        if (!text && ((msg.sticker_items && msg.sticker_items.length) || (msg.stickerItems && msg.stickerItems.length))) text = "[sticker]";
         return text;
     }
 
@@ -1849,7 +1964,17 @@
             if (msg.type === 3) {
                 // Discord's "started a call" message: a ring, not a message.
                 const ended = msg.call && msg.call.ended_timestamp;
-                if (!ended && voiceChannelId() !== msg.channel_id) {
+                const ch = C().ChannelStore.getChannel(msg.channel_id);
+                const isGroup = ch && (ch.recipients || []).length > 1;
+                let ringingMe = !isGroup;
+                if (isGroup) {
+                    try {
+                        const CS = store("CallStore");
+                        const c = CS && CS.getCall && CS.getCall(msg.channel_id);
+                        ringingMe = !!(c && Array.isArray(c.ringing) && c.ringing.map(String).includes(String(u.id)));
+                    } catch (_) { ringingMe = false; }
+                }
+                if (!ended && ringingMe && voiceChannelId() !== msg.channel_id) {
                     onCall({ type: "CALL_MESSAGE", channelId: msg.channel_id, ringing: [u.id], ringer: msg.author.id });
                 }
                 return;
@@ -1959,7 +2084,7 @@
         const usable = (e) => e && (!e.id || nitro || (e.guild && e.guild === here && !e.animated));
         const uniq = (list) => {
             const seen = new Set();
-            return list.filter((e) => { const k = e.id || e.name; if (!e || seen.has(k)) return false; seen.add(k); return true; });
+            return list.filter((e) => { if (!e) return false; const k = e.id || e.name; if (seen.has(k)) return false; seen.add(k); return true; });
         };
 
         let recent = [];
@@ -2016,18 +2141,20 @@
     // Add / remove a reaction: Discord's action, or the same request it sends.
     // emoji is a unicode emoji, or { id, name, animated } for a custom one.
     async function react(channelId, messageId, emoji, remove) {
+        const cid = snowflake(channelId, "channelId");
+        const mid = snowflake(messageId, "messageId");
         const a = props("addReaction", "removeReaction");
         const e = typeof emoji === "object" && emoji && emoji.id
             ? { id: String(emoji.id), name: emoji.name, animated: !!emoji.animated }
             : { id: null, name: typeof emoji === "object" && emoji ? emoji.name : emoji, animated: false };
         try {
             if (a && (remove ? a.removeReaction : a.addReaction)) {
-                await (remove ? a.removeReaction(channelId, messageId, e) : a.addReaction(channelId, messageId, e));
+                await (remove ? a.removeReaction(cid, mid, e) : a.addReaction(cid, mid, e));
                 return { ok: true, method: "action" };
             }
         } catch (err) { warn("reaction action", err); }
         const key = e.id ? `${e.name}:${e.id}` : e.name;
-        const url = `/channels/${channelId}/messages/${messageId}/reactions/${encodeURIComponent(key)}/@me`;
+        const url = `/channels/${cid}/messages/${mid}/reactions/${encodeURIComponent(key)}/@me`;
         if (remove) await C().RestAPI.del({ url }); else await C().RestAPI.put({ url });
         return { ok: true, method: "rest" };
     }
@@ -2036,23 +2163,26 @@
     // message arrives or is sent; fall back to the REST API (and ask Discord
     // to load the channel) the first time a channel is opened.
     async function history(channelId, limit) {
+        const cid = snowflake(channelId, "channelId");
         limit = limit || 25;
-        const ch = C().ChannelStore.getChannel(channelId);
+        const ch = C().ChannelStore.getChannel(cid);
         const MS = store("MessageStore");
         let local = null;
-        try { local = MS && MS.getMessages(channelId); } catch (_) { }
+        try { local = MS && MS.getMessages(cid); } catch (_) { }
         const arr = local && typeof local.toArray === "function" ? local.toArray() : [];
-        if (arr.length) {
-            return { channel_id: channelId, label: channelLabel(ch), source: "live",
-                     messages: arr.slice(-limit).map(simplifyMessage), typing: typingIn(channelId) };
+        const hasFullLocal = arr.length && (local.ready || local.hasFetched || arr.length >= limit);
+        if (hasFullLocal) {
+            return { channel_id: cid, label: channelLabel(ch), source: "live",
+                     messages: arr.slice(-limit).map(simplifyMessage), typing: typingIn(cid) };
         }
         try {
             const actions = props("fetchMessages", "sendMessage");
-            if (actions) actions.fetchMessages({ channelId, limit: 50 });
+            if (actions) actions.fetchMessages({ channelId: cid, limit: 50 });
         } catch (_) { }
-        const r = await C().RestAPI.get({ url: `/channels/${channelId}/messages`, query: { limit } });
+        const r = await C().RestAPI.get({ url: `/channels/${cid}/messages`, query: { limit } });
         const list = (r && r.body) || [];
-        return { channel_id: channelId, label: channelLabel(ch), source: "rest", messages: list.map(simplifyMessage).reverse() };
+        return { channel_id: cid, label: channelLabel(ch), source: "rest",
+                 messages: list.map(simplifyMessage).reverse(), typing: typingIn(cid) };
     }
 
     function nonce() {
@@ -2065,52 +2195,58 @@
     }
 
     async function sendMessage(channelId, content, replyTo) {
+        const cid = snowflake(channelId, "channelId");
         content = String(content || "").trim();
         let ref = null;
         if (replyTo) {
             let guild = null;
-            try { guild = (C().ChannelStore.getChannel(channelId) || {}).guild_id || null; } catch (_) { }
-            ref = { guild_id: guild || undefined, channel_id: channelId, message_id: String(replyTo) };
+            try { guild = (C().ChannelStore.getChannel(cid) || {}).guild_id || null; } catch (_) { }
+            ref = { guild_id: guild || undefined, channel_id: cid, message_id: snowflake(replyTo, "replyTo") };
         }
         if (!content) throw new Error("Nothing to send");
         if (content.length > 2000) throw new Error("Discord messages can be at most 2000 characters");
+        const msgNonce = nonce();
         const actions = props("sendMessage", "editMessage");
         if (actions && actions.sendMessage) {
             try {
                 // Newer Discord reads a 4th "options" argument (nonce etc.);
                 // leaving it out was the "reading 'nonce'" error.
-                await actions.sendMessage(channelId,
+                await actions.sendMessage(cid,
                     { content, tts: false, invalidEmojis: [], validNonShortcutEmojis: [] },
                     undefined, ref
-                        ? { nonce: nonce(), messageReference: ref, allowedMentions: { parse: ["users", "roles", "everyone"], replied_user: true } }
-                        : { nonce: nonce() });
+                        ? { nonce: msgNonce, messageReference: ref, allowedMentions: { parse: ["users", "roles", "everyone"], replied_user: true } }
+                        : { nonce: msgNonce });
                 return { ok: true, method: "action" };
             } catch (e) {
                 warn("sendMessage action failed, using the REST API:", e);
             }
         }
-        await C().RestAPI.post({ url: `/channels/${channelId}/messages`, body: { content, nonce: nonce(), tts: false, ...(ref ? { message_reference: ref } : {}) } });
+        await C().RestAPI.post({ url: `/channels/${cid}/messages`, body: { content, nonce: msgNonce, tts: false, ...(ref ? { message_reference: ref } : {}) } });
         return { ok: true, method: "rest" };
     }
 
     // Edit / delete one of your own messages.
     async function editMessage(channelId, messageId, content) {
+        const cid = snowflake(channelId, "channelId");
+        const mid = snowflake(messageId, "messageId");
         content = String(content || "").trim();
         if (!content) throw new Error("A message can't be empty (delete it instead)");
         if (content.length > 2000) throw new Error("Discord messages can be at most 2000 characters");
         const a = props("editMessage", "sendMessage");
         try {
-            if (a && a.editMessage) { await a.editMessage(channelId, messageId, { content }); return { ok: true, method: "action" }; }
+            if (a && a.editMessage) { await a.editMessage(cid, mid, { content }); return { ok: true, method: "action" }; }
         } catch (e) { warn("editMessage action", e); }
-        await C().RestAPI.patch({ url: `/channels/${channelId}/messages/${messageId}`, body: { content } });
+        await C().RestAPI.patch({ url: `/channels/${cid}/messages/${mid}`, body: { content } });
         return { ok: true, method: "rest" };
     }
     async function deleteMessage(channelId, messageId) {
+        const cid = snowflake(channelId, "channelId");
+        const mid = snowflake(messageId, "messageId");
         const a = props("deleteMessage", "sendMessage");
         try {
-            if (a && a.deleteMessage) { await a.deleteMessage(channelId, messageId); return { ok: true, method: "action" }; }
+            if (a && a.deleteMessage) { await a.deleteMessage(cid, mid); return { ok: true, method: "action" }; }
         } catch (e) { warn("deleteMessage action", e); }
-        await C().RestAPI.del({ url: `/channels/${channelId}/messages/${messageId}` });
+        await C().RestAPI.del({ url: `/channels/${cid}/messages/${mid}` });
         return { ok: true, method: "rest" };
     }
 
@@ -2133,8 +2269,10 @@
         watchCaptcha();
         for (const t of ["CALL_CREATE", "CALL_UPDATE", "CALL_DELETE"]) f.subscribe(t, (e) => onCall({ ...e, type: t }));
         // Joining the call any other way (in Discord itself) also ends the ringing.
-        f.subscribe("VOICE_CHANNEL_SELECT", () => {
-            if (incoming && voiceChannelId() === incoming.channel_id) onCall({ type: "CALL_DELETE", channelId: incoming.channel_id });
+        f.subscribe("VOICE_CHANNEL_SELECT", (e) => {
+            if (incoming && ((e && e.channelId === incoming.channel_id) || voiceChannelId() === incoming.channel_id)) {
+                onCall({ type: "CALL_DELETE", channelId: incoming.channel_id });
+            }
         });
         // Backup: Discord's call list, checked every second (catches rings the
         // events above miss, and notices when ringing stops).
@@ -2194,16 +2332,16 @@
         setTimeout(() => waitForDiscord(tries + 1), 100);
     })();
 
-    // On-screen keyboard: tapping a text field asks Steam to show its keyboard.
-    setInterval(() => {
+    // On-screen keyboard: delegated click listener on text inputs (no 1s DOM scan,
+    // and never fires on checkboxes, sliders, or buttons).
+    const TEXT_INPUT_SEL = 'textarea, [role="textbox"], [contenteditable="true"], input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=button]):not([type=submit]):not([type=reset]):not([type=file]):not([type=color])';
+    document.addEventListener("click", (e) => {
         try {
-            for (const el of document.querySelectorAll('input, textarea, [role="textbox"], [contenteditable="true"]')) {
-                if (el.dataset.discordioKb) continue;
-                el.dataset.discordioKb = "1";
-                el.addEventListener("click", () => emit("keyboard", null));
+            if (e.target && e.target.closest && e.target.closest(TEXT_INPUT_SEL)) {
+                emit("keyboard", null);
             }
         } catch (_) { }
-    }, 1000);
+    }, true);
 
     connect();
 })();

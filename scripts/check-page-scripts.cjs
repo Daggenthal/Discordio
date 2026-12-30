@@ -4,7 +4,7 @@ const deep = () => new Proxy(function () {}, {
   get: (t, k) => k === Symbol.toPrimitive ? () => "" : k === "then" ? undefined : deep(),
   apply: () => deep(), construct: () => deep(),
 });
-const ctx = { console, setTimeout: () => 0, setInterval: () => 0, clearTimeout() {}, clearInterval() {},
+const ctx = { console, setTimeout: () => 0, setInterval: () => 0, clearTimeout() {}, clearInterval() {}, requestAnimationFrame: () => 0,
   WebSocket: function () { this.readyState = 0; }, document: deep(), navigator: deep(), location: { pathname: "/", href: "https://discord.com/app" },
   HTMLMediaElement: function () {}, RTCPeerConnection: function () {}, MediaStream: function () {}, Vencord: undefined,
   addEventListener() {}, dispatchEvent() {}, performance: { now: () => 0 }, localStorage: deep(), JSON, Math, Date, Promise, Object, Array, Set, Map, WeakMap, WeakRef, Proxy, Reflect, Error, String, Number, Boolean, RegExp, BigInt, Symbol };

@@ -6,6 +6,7 @@
 // works on any Discord screen without depending on Discord internals.
 (() => {
     if (window.top !== window) return;
+    if (window.DISCORDIO_NAV) return;
     const SELECTOR = [
         "button", "a[href]", "input", "textarea", "select",
         "[role=button]", "[role=link]", "[role=treeitem]", "[role=tab]", "[role=option]",
@@ -17,8 +18,10 @@
     let current = null;
     let enabled = false;
     let ring = null;
+    let navGen = 0;
 
     const ensureRing = () => {
+        if (!document.body) return null;
         if (ring && document.body.contains(ring)) return ring;
         ring = document.createElement("div");
         ring.id = "discordio-nav-ring";
@@ -54,10 +57,14 @@
         const seen = new Set();
         return [...root.querySelectorAll(SELECTOR)].filter((el) => {
             if (!visible(el)) return false;
-            // Skip elements nested inside another candidate that fully contains them,
-            // e.g. a button inside a clickable list row.
+            // Allow nested action controls (buttons/links) inside clickable list rows,
+            // while skipping redundant inner wrappers inside buttons.
             const parent = el.parentElement && el.parentElement.closest(SELECTOR);
-            if (parent && seen.has(parent)) return false;
+            if (parent && seen.has(parent)) {
+                const isRowContainer = parent.matches("[role=listitem], [tabindex='0']:not(button):not(a):not([role=button])");
+                const isAction = el.matches("button, a[href], [role=button], [role=switch], [role=checkbox], input");
+                if (!(isRowContainer && isAction)) return false;
+            }
             seen.add(el);
             return true;
         });
@@ -66,8 +73,13 @@
     const center = (r) => ({ x: r.left + r.width / 2, y: r.top + r.height / 2 });
 
     const draw = () => {
+        if (!enabled) {
+            if (ring) ring.style.display = "none";
+            return;
+        }
         const ringEl = ensureRing();
-        if (!enabled || !current || !document.contains(current)) {
+        if (!ringEl) return;
+        if (!current || !document.contains(current)) {
             ringEl.style.display = "none";
             return;
         }
@@ -77,6 +89,13 @@
             left: `${r.left - 4}px`, top: `${r.top - 4}px`,
             width: `${r.width + 8}px`, height: `${r.height + 8}px`,
         });
+    };
+
+    let drawScheduled = false;
+    const scheduleDraw = () => {
+        if (!enabled || drawScheduled) return;
+        drawScheduled = true;
+        requestAnimationFrame(() => { drawScheduled = false; draw(); });
     };
 
     const setCurrent = (el) => {
@@ -151,7 +170,7 @@
     const openKeyboard = () => { try { window.DISCORDIO.emit("keyboard", null); } catch (_) { } };
 
     const isTextField = (el) =>
-        el.matches("input:not([type=checkbox]):not([type=radio]):not([type=button]), textarea, [role=textbox], [contenteditable=true]");
+        el.matches("input:not([type=checkbox]):not([type=radio]):not([type=button]):not([type=submit]):not([type=reset]):not([type=range]):not([type=file]):not([type=color]), textarea, [role=textbox], [contenteditable=true]");
 
     const select = () => {
         if (!current || !document.contains(current)) {
@@ -164,6 +183,8 @@
             openKeyboard();
             return true;
         }
+        const prevLayer = topLayer();
+        const myGen = navGen;
         const r = el.getBoundingClientRect();
         const opts = { bubbles: true, cancelable: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, button: 0 };
         el.dispatchEvent(new PointerEvent("pointerdown", opts));
@@ -172,8 +193,14 @@
         el.dispatchEvent(new PointerEvent("pointerup", opts));
         el.dispatchEvent(new MouseEvent("mouseup", opts));
         el.click();
-        // Whatever was clicked may have opened a popup or changed the page.
-        setTimeout(() => { if (!document.contains(current) || topLayer()) setCurrent(pickInitial()); else draw(); }, 300);
+        // Only jump focus if the clicked element vanished or a NEW popup/modal opened,
+        // and only if the user hasn't already moved the cursor.
+        setTimeout(() => {
+            if (!enabled || myGen !== navGen) return;
+            const nowLayer = topLayer();
+            if (!document.contains(current) || (nowLayer && nowLayer !== prevLayer)) setCurrent(pickInitial());
+            else draw();
+        }, 300);
         return true;
     };
 
@@ -186,8 +213,9 @@
 
     const back = () => {
         if (topLayer()) {
+            const myGen = navGen;
             key("Escape", "Escape", 27);
-            setTimeout(() => setCurrent(pickInitial()), 250);
+            setTimeout(() => { if (enabled && myGen === navGen) setCurrent(pickInitial()); }, 250);
             return true;
         }
         return false; // the plugin closes the Discord view
@@ -205,9 +233,14 @@
     // ---- On-screen controls legend ----------------------------------------
     // A bar along the bottom listing what each controller button does while
     // Discord is open. The View / Select button hides or shows it.
+    const getStorage = () => {
+        try { if (window.localStorage) return window.localStorage; } catch (_) { }
+        try { if (window.Vencord && Vencord.Util && Vencord.Util.localStorage) return Vencord.Util.localStorage; } catch (_) { }
+        return null;
+    };
     let legend = null;
     let legendHidden = false;
-    try { legendHidden = localStorage.getItem("discordio-legend-hidden") === "1"; } catch (_) { }
+    try { const s = getStorage(); legendHidden = !!(s && s.getItem("discordio-legend-hidden") === "1"); } catch (_) { }
 
     const BADGE_COLORS = { A: "#3ba55d", B: "#ed4245", X: "#3b82f6", Y: "#f0b232" };
     const LEGEND = [
@@ -230,6 +263,7 @@
     };
 
     const ensureLegend = () => {
+        if (!document.body) return null;
         if (legend && document.body.contains(legend)) return legend;
         legend = document.createElement("div");
         legend.id = "discordio-legend";
@@ -252,28 +286,36 @@
     };
 
     const drawLegend = () => {
-        ensureLegend().style.display = enabled && !legendHidden ? "flex" : "none";
+        if (!enabled || legendHidden) {
+            if (legend) legend.style.display = "none";
+            return;
+        }
+        const el = ensureLegend();
+        if (el) el.style.display = "flex";
     };
 
     window.DISCORDIO_NAV = (action) => {
+        navGen++;
         switch (action) {
             case "show-highlight": enabled = true; if (!current) current = pickInitial(); draw(); drawLegend(); return { handled: true };
             case "hide-highlight": enabled = false; draw(); drawLegend(); return { handled: true };
             case "toggle-legend":
                 legendHidden = !legendHidden;
-                try { localStorage.setItem("discordio-legend-hidden", legendHidden ? "1" : "0"); } catch (_) { }
+                try { const s = getStorage(); if (s) s.setItem("discordio-legend-hidden", legendHidden ? "1" : "0"); } catch (_) { }
                 drawLegend();
                 return { handled: true };
             case "up": case "down": case "left": case "right":
-                enabled = true; return { handled: move(action) };
-            case "select": enabled = true; return { handled: select() };
+                enabled = true; drawLegend(); return { handled: move(action) };
+            case "select": enabled = true; drawLegend(); return { handled: select() };
             case "back": return { handled: back() };
             case "scroll-up": return { handled: scroll(-1) };
             case "scroll-down": return { handled: scroll(1) };
-            case "quick-switcher":
+            case "quick-switcher": {
+                const myGen = navGen;
                 key("k", "KeyK", 75, { ctrlKey: true });
-                setTimeout(() => { setCurrent(pickInitial()); openKeyboard(); }, 300);
+                setTimeout(() => { if (enabled && myGen === navGen) { setCurrent(pickInitial()); openKeyboard(); } }, 300);
                 return { handled: true };
+            }
             case "prev-server": key("ArrowUp", "ArrowUp", 38, { ctrlKey: true, altKey: true }); return { handled: true };
             case "next-server": key("ArrowDown", "ArrowDown", 40, { ctrlKey: true, altKey: true }); return { handled: true };
         }
@@ -281,8 +323,8 @@
     };
 
     // Keep the highlight glued to its element as Discord re-renders and scrolls.
-    addEventListener("scroll", draw, true);
-    addEventListener("resize", draw);
+    addEventListener("scroll", scheduleDraw, true);
+    addEventListener("resize", scheduleDraw);
     // Using the mouse moves the highlight to what was clicked.
     addEventListener("mousedown", (e) => {
         if (!e.isTrusted) return;
