@@ -37,7 +37,7 @@ After that, Discordio keeps itself up to date from Game Mode. Pick **Stable** fo
 
 ### 🏪 Why Isn't It on the Decky Store?
 
-Decky's Plugin Store doesn't accept plugins that use AI-assisted code ([their submission rules](https://wiki.deckbrew.xyz/en/plugin-dev/submitting-plugins)). Since parts of Discordio were written with Claude Code, it can't be listed there. I fully understand why, and I get where they're coming from. This is just a heads up in case you were wondering why you won't find it in the store. Installing from the URL above works the same way, and Discordio keeps itself updated after that.
+Decky's Plugin Store doesn't accept plugins that use AI-assisted code ([their submission rules](https://wiki.deckbrew.xyz/en/plugin-dev/submitting-plugins)). Since parts of Discordio were written with AI assistance, it can't be listed there. I fully understand why, and I get where they're coming from. This is just a heads up in case you were wondering why you won't find it in the store. Installing from the URL above works the same way, and Discordio keeps itself updated after that.
 
 ---
 
@@ -75,7 +75,7 @@ Decky's Plugin Store doesn't accept plugins that use AI-assisted code ([their su
 
 ## 💭 Why I Made Discordio
 
-What I focused on most with Discordio was making it as seamless as possible. It gives us the same control we have in the app, while keeping it simple and easy to read and use. I wanted something that let me keep Discord open while playing with the homies, and the other options at the time just didn't cut it or had issues. So I started working on this myself, then used Claude Code (Pro) to work on the rest. I combed over the code myself as well, and heavily tested each feature.
+What I focused on most with Discordio was making it as seamless as possible. It gives us the same control we have in the app, while keeping it simple and easy to read and use. I wanted something that let me keep Discord open while playing with the homies, and the other options at the time just didn't cut it or had issues. So I started working on this myself, then used AI coding tools to help build out and refine the rest. I combed over the code myself as well, and heavily tested each feature.
 
 If something isn't working, there's a Diagnostics section at the bottom where you can get your logs. They're anonymized, and you can read them yourself if you'd like. Feel free to send them to me so I can take a look.
 
@@ -137,7 +137,7 @@ gh release edit build-N --prerelease=false --latest
 
 Yoyo! I go by Daggenthal for development work (You can go look at Peacebringer / Warshade, which are essentially the same thing, and judge them for their horrors haha), but I've been tinkering and building computers since roughly 2001 / 2002. Started focusing mostly on Linux / UNIX back in 2008 as a daily driver, and to this day I still daily drive it. I used to work with Disaster Recovery, but I enjoy tinkering with Containers and Server Administration, but I have since focused away from all of that and focus mostly on console (or handheld) repairs / microsoldering work nowadays. 
 
-My current PC is a Steam Machine, and I study languages as well as a strong passion of mine! I actually typed all of this (README) out, just the silly Emojis was the work of Claude, honestly. Personally, I don't find the point in them and I prefer the information to be direct, but the world is changing and people like the emojis, so here we go.
+My current PC is a Steam Machine, and I study languages as well as a strong passion of mine! I actually typed all of this (README) out, just the silly Emojis were added by AI, honestly. Personally, I don't find the point in them and I prefer the information to be direct, but the world is changing and people like the emojis, so here we go.
 
 ## Credits
 

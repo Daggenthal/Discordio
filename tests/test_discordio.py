@@ -13,7 +13,7 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "defaults"))
 
-from discordio import diag, messages, privacy, screenshots, settings, system, updates  # noqa: E402
+from discordio import diag, messages, privacy, screenshots, settings, system  # noqa: E402
 
 
 class TestDiagRedaction(unittest.TestCase):
@@ -193,6 +193,10 @@ class TestBridgeAndOverlayEngine(unittest.TestCase):
         self.assertFalse(rx.match("has space"))
 
     def test_updates_build_number(self):
+        try:
+            from discordio import updates
+        except ModuleNotFoundError:
+            self.skipTest("aiohttp not installed")
         self.assertEqual(updates.build_number("0.1.0-build.42"), 42)
         self.assertEqual(updates.build_number("build-105"), 105)
         self.assertEqual(updates.build_number("dev"), 0)

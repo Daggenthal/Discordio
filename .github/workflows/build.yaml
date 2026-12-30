@@ -17,15 +17,15 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: '9.4.0'
 
@@ -45,6 +45,7 @@ jobs:
 
       - name: Check Python, unit tests, and injected JS
         run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq python3-aiohttp
           python3 -m py_compile main.py defaults/*.py defaults/discordio/*.py
           python3 -m unittest discover -s tests -p "test_*.py" -v
           for f in defaults/page/*.js defaults/overlay_web.js; do node --check "$f"; done
@@ -73,7 +74,7 @@ jobs:
           done
 
       - name: Upload plugin
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Discordio
           path: out/unzipped/*
